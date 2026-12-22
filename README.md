@@ -6,7 +6,7 @@ them to the worker over the worker's stdin and stdout, using the sdk-rust stdio
 protocol (`arch_docs/stdio_worker.md` in sdk-rust). It keeps the worker to the
 tasks it was given, kills it when a task runs past its timeout, and restarts it.
 
-[SPEC.md](SPEC.md) describes the behavior in full.
+[docs/SPEC.md](docs/SPEC.md) describes the behavior in full.
 
 **The sandbox is off by default.** Turn it on for code you do not trust, see
 [Sandbox](#sandbox) below. Section 8 of the spec lists what it does not cover.

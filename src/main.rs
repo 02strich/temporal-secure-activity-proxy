@@ -3,7 +3,7 @@
 //! the server connection, polls for tasks and dispatches them to the worker's open polls, keeps
 //! the worker to the tasks it was given, and kills it when a task runs past its timeout.
 //!
-//! `SPEC.md` describes the behavior.
+//! `docs/SPEC.md` describes the behavior.
 
 mod codec;
 mod config;

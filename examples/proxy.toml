@@ -1,4 +1,4 @@
-# Config for running examples/python/worker.py. See SPEC.md for every setting.
+# Config for running examples/python/worker.py. See docs/SPEC.md for every setting.
 task_queue = "untrusted"
 command = ["python", "-u", "examples/python/worker.py"]
 timeout_grace = "2s"

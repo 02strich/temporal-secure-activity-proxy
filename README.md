@@ -1,7 +1,7 @@
 # temporal-secure-activity-proxy
 
-Runs an untrusted Temporal activity and Nexus worker in child processes with no
-server connection of their own. The proxy polls Temporal for tasks and dispatches
+Runs an untrusted Temporal activity and Nexus worker in child processes, or in a
+sandbox on Modal, with no server connection of their own. The proxy polls Temporal for tasks and dispatches
 them to the worker over the worker's stdin and stdout, using the sdk-rust stdio
 protocol (`arch_docs/stdio_worker.md` in sdk-rust). It keeps the worker to the
 tasks it was given, kills it when a task runs past its timeout, and restarts it.
@@ -106,6 +106,35 @@ network = false
 With `sandbox-exec`, keep the API key and other
 credentials in `temporal.toml`: the proxy does not start while they
 are in its environment, because the worker could read them there.
+
+### On Modal
+
+`type = "modal"` runs the workers on [Modal](https://modal.com) instead of on the
+proxy's machine, each task in a process of its own:
+
+```toml
+task_queue = "untrusted"
+command = ["python", "-u", "/srv/worker.py"]
+lifecycle = "per-task"
+
+[sandbox]
+type = "modal"
+image = "docker.io/acme/worker:1" # or "im-..." for one built on Modal
+region = "us-east"
+```
+
+Set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` for the proxy. The image needs the
+worker, `sh` and `setsid`. No environment variables are passed unless `pass_env`
+names them.
+
+The proxy starts one sandbox and uses it for all tasks. When there has been no task
+for `idle_timeout`, Modal ends it, and the next task starts a new one.
+[Section 2.5](docs/SPEC.md#25-workers-on-modal) of the spec has all settings.
+
+**Tasks on Modal are not kept apart yet.** They share the sandbox's files and
+processes, so do not use this for tasks that must not see each other.
+
+`cargo test -- --ignored` runs the tests that need a Modal account.
 
 ## Python worker
 

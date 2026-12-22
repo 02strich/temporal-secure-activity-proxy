@@ -1,7 +1,7 @@
 # Proxy behavior
 
 `temporal-secure-activity-proxy` runs an untrusted Temporal worker in child
-processes and is the only party that talks to the Temporal server. The worker
+processes, on its own machine or on Modal, and is the only party that talks to the Temporal server. The worker
 serves activity and Nexus tasks. Each process is connected to the proxy through
 its stdin and stdout and speaks the sdk-rust stdio protocol, version 1
 (`arch_docs/stdio_worker.md` in sdk-rust).
@@ -70,6 +70,7 @@ The proxy's identity on every request to the server is
 2. The worker's environment holds only the variables named in `pass_env`, with the
    values the proxy was started with. A variable the proxy does not have is left
    out. The default is `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` and `TZ`.
+   With the `"modal"` sandbox (2.5) the default is none.
    Patterns are not supported. Naming a `TEMPORAL_*` variable is an error, because
    these give access to the server.
 3. The proxy sends `Hello` with the namespace, task queue, identity and
@@ -105,7 +106,9 @@ The proxy's identity on every request to the server is
 
 ### 2.4 Sandbox
 
-A `[sandbox]` section in the config file confines every worker, in both
+A `[sandbox]` section in the config file confines every worker. Its `type` says
+how, and what the other settings are. For `"modal"` see 2.5. The rest of this
+section is about the two that run workers on the proxy's machine, in both
 lifecycles:
 
 | Setting   | Default  | Meaning                                                             |
@@ -140,6 +143,53 @@ operating system. Without the section it runs workers unconfined, on every syste
    belong in `temporal.toml`, which the worker cannot read unless it is listed.
 7. `bubblewrap`: the worker sees only its own processes, and is killed when the proxy
    dies for whatever reason.
+
+### 2.5 Workers on Modal
+
+With `type = "modal"` the workers run in a sandbox on [Modal](https://modal.com),
+which is a virtual machine there. It needs `lifecycle = "per-task"`.
+
+| Setting        | Default                            | Meaning                                                                                         |
+| -------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `type`         | required                           | `"modal"`.                                                                                      |
+| `image`        | required                           | A public image such as `"docker.io/acme/worker:1"`, or the ID of an image on Modal (`"im-..."`). |
+| `app`          | `"temporal-secure-activity-proxy"` | Modal app the sandboxes belong to. Created if it does not exist.                                |
+| `region`       | none                               | Modal region, such as `"us-east"`. Without it Modal picks one.                                  |
+| `cpu`          | `1.0`                              | Physical cores, for all workers in the sandbox together.                                        |
+| `memory_mib`   | `1024`                             | Memory, for all workers in the sandbox together.                                                |
+| `idle_timeout` | `"60s"`                            | Time without a worker after which Modal ends the sandbox. At least `"10s"`.                     |
+| `lifetime`     | `"1h"`                             | Time after which Modal ends the sandbox in any case. At most `"24h"`.                           |
+| `network`      | `false`                            | Whether the workers can use the network.                                                        |
+
+1. The Modal token comes from `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` or from
+   `~/.modal.toml`. Naming a `MODAL_*` variable in `pass_env` is an error.
+2. The image holds the worker program and everything it needs, plus `sh` and
+   `setsid`. `command` is run in the image. Nothing is copied from the proxy's
+   machine.
+3. The proxy keeps one sandbox and starts a process in it for each task. All tasks
+   share the sandbox, see section 8.
+4. Nothing runs in the sandbox while there is no task, so Modal ends it
+   `idle_timeout` after the last worker is gone. The next task gets a new one.
+5. A task also gets a new sandbox if the current one could reach its `lifetime`
+   before the task's deadline (5) and `shutdown_grace` have passed. The earlier one
+   goes on until its workers are done. A task that may take longer than a whole
+   `lifetime` always gets a new one, and is lost if it is still running at the end
+   of that.
+6. If the current sandbox is gone or does not respond, the worker is started in a
+   new one, within the same `startup_timeout`. Workers that were in a lost sandbox
+   are lost (6).
+7. Killing a worker kills its process group and leaves the other workers alone. If
+   that does not work within 10s, the proxy ends the sandbox and so every worker
+   in it.
+8. Modal ends every worker shortly after its task's deadline and `shutdown_grace`
+   have passed, even if the proxy is gone by then. The sandbox is idle after that.
+9. The proxy starts a sandbox and runs a command in it at startup. If that does not
+   work, it exits with an error. The first start with an image takes longer, because
+   Modal fetches the image.
+10. Each proxy has a sandbox of its own. A proxy that exits leaves it to its idle
+    timeout.
+11. The proxy connects to `api.modal.com` and `*.w.modal.host` directly. It does not
+    use an HTTP proxy.
 
 ## 3. Polling and dispatch
 
@@ -223,10 +273,17 @@ A second signal makes the proxy exit at once with status 130.
 
 ## 8. Not covered yet
 
+- **TODO: tasks on Modal are not kept apart.** They share one sandbox (2.5) and run
+  as the same user. A task can read and change files that another left or is using,
+  stop its process, read its memory, and use up the CPU, memory and disk space they
+  share. Something it leaves running outside its process group stays until the
+  sandbox ends. Do not use `"modal"` for tasks that must not see each other.
+  Options are a sandbox for each task, which costs a start each time, or a user and
+  a private directory for each task inside the shared one.
 - **No sandbox by default:** without a `[sandbox]` section the worker can use the
   network and read any file the proxy's user can, including `temporal.toml` and
   TLS keys, and it can look up the proxy's environment.
-- **Resources:** there is no limit on CPU, memory, disk space, or how many worker
+- **Resources:** except on Modal, there is no limit on CPU, memory, disk space, or how many worker
   polls and so tasks a pool worker can hold.
 - **Network:** it is all or nothing. A worker with network access can also connect
   to services on the same machine and to the Temporal server. On Linux that
@@ -239,4 +296,8 @@ A second signal makes the proxy exit at once with status 130.
   out of the sandbox.
 - **Orphans:** if the proxy crashes, gets SIGKILL or a second signal, it does not
   kill its workers, except in the Linux sandbox. Their stdin closes, which makes a
-  well-behaved worker exit.
+  well-behaved worker exit. On Modal it stays open, and they run until their time
+  limit (2.5).
+- **Modal client:** Modal has no official client for Rust. The proxy uses
+  `terse-modal`, a port of Modal's Go client that also presents itself to Modal as
+  that client.

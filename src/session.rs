@@ -82,7 +82,7 @@ pub async fn run_pooled(ctx: &Ctx) -> End {
         // It has no task yet, so there is no reason to wait for it.
         grace: Duration::ZERO,
     };
-    match start(ctx, &limit).await {
+    match start(ctx, &limit, None).await {
         Ok((session, id)) => {
             let span = info_span!("worker", id);
             session.run(limit).instrument(span).await
@@ -108,7 +108,12 @@ pub async fn run_for_task(ctx: &Ctx, task: Task) {
             .map_or(ready_by, |d| ready_by.min(d.into())),
         grace: ctx.config.shutdown_grace,
     };
-    match start(ctx, &limit).await {
+    // After its task, the worker still has time to exit.
+    let run_limit = task
+        .inflight
+        .time_left()
+        .map(|left| left + ctx.config.shutdown_grace);
+    match start(ctx, &limit, run_limit).await {
         Ok((mut session, id)) => {
             session.inflight.insert(token, task.inflight);
             session.assignment = Some(Assignment {
@@ -149,14 +154,18 @@ impl StartLimit {
     }
 }
 
-/// Launches a worker. Returns its session and the id to log it under.
-async fn start<'a>(ctx: &'a Ctx, limit: &StartLimit) -> Result<(Session<'a>, String), End> {
+/// Launches a worker that may run for `run_limit`. Returns its session and the id to log it under.
+async fn start<'a>(
+    ctx: &'a Ctx,
+    limit: &StartLimit,
+    run_limit: Option<Duration>,
+) -> Result<(Session<'a>, String), End> {
     let Launched {
         id,
         input,
         output,
         worker,
-    } = match limit.apply(ctx, ctx.launcher.launch()).await {
+    } = match limit.apply(ctx, ctx.launcher.launch(run_limit)).await {
         Ok(Ok(launched)) => launched,
         Ok(Err(e)) => return Err(End::Lost(format!("{e:#}"))),
         Err(NotReady::Late) => return Err(End::Lost("it did not start in time".to_string())),

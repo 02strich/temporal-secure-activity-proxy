@@ -1,0 +1,23 @@
+[package]
+name = "temporal-secure-activity-proxy"
+version = "0.1.0"
+edition = "2024"
+description = "Runs an untrusted Temporal activity and Nexus worker as a child process and proxies its server calls over stdio"
+publish = false
+
+[dependencies]
+# From a fork branch until the `stdio` protocol lands in upstream sdk-rust.
+temporalio-client = { git = "https://github.com/02strich/temporalio-sdk-rust.git", branch = "stdioworker" }
+temporalio-common = { git = "https://github.com/02strich/temporalio-sdk-rust.git", branch = "stdioworker" }
+
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+prost = "0.14"
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "process", "io-util", "signal", "time", "sync"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+# The well-known types the generated Temporal protos use.
+prost-types = { version = "0.7", package = "prost-wkt-types" }

@@ -1,0 +1,9 @@
+# Config for running examples/python/worker.py. See SPEC.md for every setting.
+task_queue = "untrusted"
+command = ["python", "-u", "examples/python/worker.py"]
+timeout_grace = "2s"
+
+# Confines the worker. Needs absolute paths, in `command` as well. See the README.
+# [sandbox]
+# type = "sandbox-exec" # or "bubblewrap" on Linux
+# read = ["/path/to/examples/python", "/path/to/python"]

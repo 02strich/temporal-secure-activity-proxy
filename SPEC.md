@@ -1,0 +1,242 @@
+# Proxy behavior
+
+`temporal-secure-activity-proxy` runs an untrusted Temporal worker in child
+processes and is the only party that talks to the Temporal server. The worker
+serves activity and Nexus tasks. Each process is connected to the proxy through
+its stdin and stdout and speaks the sdk-rust stdio protocol, version 1
+(`arch_docs/stdio_worker.md` in sdk-rust).
+
+In this document, a _server poll_ is a long poll the proxy has open at the
+Temporal server. A _worker poll_ is a poll call the worker has open at the
+proxy.
+
+## 1. Configuration
+
+### 1.1 Server connection
+
+1. The connection and the namespace come only from the Temporal SDK environment
+   configuration: the `temporal.toml` profile, with `TEMPORAL_*` variables on
+   top. `TEMPORAL_CONFIG_FILE` and `TEMPORAL_PROFILE` select the file and the
+   profile. Without either, the proxy uses `localhost:7233` and `default`.
+2. At startup the proxy connects and describes the namespace. If either fails,
+   it exits with an error and does not start the worker.
+
+### 1.2 Proxy config file
+
+The proxy reads the TOML file named by `--config`. It exits with an error if the
+file is missing, incomplete or has an unknown setting. Durations are strings
+such as `"500ms"`, `"5s"` or `"2m"`.
+
+| Setting                 | Default                       | Meaning                                                                                                                  |
+| ----------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `task_queue`            | required                      | Task queue to serve.                                                                                                     |
+| `command`               | required                      | Worker program and arguments, as a list. Not run through a shell. Relative paths start at the proxy's working directory. |
+| `pass_env`              | see 2.1                       | Names of the environment variables the worker gets, as a list. Replaces the default list.                                |
+| `[sandbox]`             | none                          | Section that confines the worker (2.4). Without it the worker is a plain child process.                                  |
+| `lifecycle`             | `"pool"`                      | `"pool"`: long-lived worker processes (2.2). `"per-task"`: one process for each task (2.3).                              |
+| `pool_size`             | `1`                           | Number of worker processes. Only with `lifecycle = "pool"`.                                                              |
+| `max_concurrent_tasks`  | `10`                          | Most tasks at once, for each of activities and Nexus. Only with `lifecycle = "per-task"`.                                |
+| `deployment_name`       | none                          | Worker deployment name. Turns worker versioning on (1.3).                                                                |
+| `deployment_version`    | none                          | Build ID of the worker deployment version. Goes together with `deployment_name`.                                         |
+| `activities`            | `true`                        | Serve activity tasks.                                                                                                    |
+| `nexus`                 | `true`                        | Serve Nexus tasks.                                                                                                       |
+| `max_concurrent_polls`  | `5`                           | Most server polls open at once, for each of activities and Nexus.                                                        |
+| `timeout_grace`         | `"5s"`                        | Time a task may run past its timeout before its worker is killed.                                                        |
+| `startup_timeout`       | `"30s"`                       | Time a new worker has to start and complete the handshake.                                                               |
+| `shutdown_grace`        | `"30s"`                       | Time a worker has to exit, from the shutdown signal (7) or from the end of its only task (2.3).                          |
+
+### 1.3 Worker versioning
+
+1. Without `deployment_name` and `deployment_version`, the proxy polls as an
+   _unversioned_ worker and gets the tasks the server routes to those.
+2. With both, it polls as a _versioned_ worker of that deployment version. The
+   server sends it tasks only as the deployment's routing allows, so a new
+   version gets no regular traffic until it is made current or ramping.
+3. Setting only one of them is an error.
+4. The version a worker reports about itself is ignored.
+
+### 1.4 Identity
+
+The proxy's identity on every request to the server is
+`<pid>@secure-activity-proxy`.
+
+## 2. Worker processes
+
+### 2.1 Every worker process
+
+1. Each worker runs in a process group of its own. Its stderr goes to the proxy's
+   stderr.
+   When the worker exits or is killed, everything left in that group is killed.
+2. The worker's environment holds only the variables named in `pass_env`, with the
+   values the proxy was started with. A variable the proxy does not have is left
+   out. The default is `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` and `TZ`.
+   Patterns are not supported. Naming a `TEMPORAL_*` variable is an error, because
+   these give access to the server.
+3. The proxy sends `Hello` with the namespace, task queue, identity and
+   namespace description. `worker_poll_complete_on_shutdown` is cleared in the
+   description, because a draining worker drops its open polls.
+4. The worker must be started and answer `Ready` with protocol version 1 within
+   `startup_timeout`, or it is killed.
+5. A worker that breaks the protocol is killed.
+
+### 2.2 `lifecycle = "pool"`
+
+1. The proxy starts `pool_size` worker processes at startup and keeps that many
+   running. Each serves many tasks, several at once.
+2. When a worker exits or is killed, for whatever reason, the proxy starts
+   another in its place. The wait starts at 500ms, doubles each time up to
+   30s, and starts over after a worker that ran for more than 60s. Each place in
+   the pool has its own wait.
+
+### 2.3 `lifecycle = "per-task"`
+
+1. The proxy starts a worker process when it has received a task, and only then.
+   No worker runs while there is no task.
+2. The process gets that one task, as the answer to its first poll of the task's
+   kind. Its other polls stay open until it exits.
+3. Once the worker has reported the task and the server has answered, the proxy
+   sends `Shutdown`. A worker still running `shutdown_grace` later is killed.
+4. At most `max_concurrent_tasks` processes run at once for activities, and as
+   many for Nexus. A process counts until it is gone, not just until its task is
+   done.
+5. A process that ends without reporting its task, or cannot be started, is not
+   restarted. The task is reported as in section 6, and a retry by the server
+   gets a new process.
+
+### 2.4 Sandbox
+
+A `[sandbox]` section in the config file confines every worker, in both
+lifecycles:
+
+| Setting   | Default  | Meaning                                                             |
+| --------- | -------- | ------------------------------------------------------------------- |
+| `type`    | required | `"sandbox-exec"` or `"bubblewrap"`.                                 |
+| `read`    | `[]`     | Files and directories the worker can read and run programs from.    |
+| `write`   | `[]`     | Files and directories the worker can also change.                   |
+| `network` | `false`  | Whether the worker can use the network, local services included.    |
+
+`sandbox-exec` is part of macOS. `bubblewrap` runs on Linux and needs the `bwrap`
+program. The proxy uses the one the config file names and never picks one by
+operating system. Without the section it runs workers unconfined, on every system.
+
+1. Besides these paths a worker can read only the programs and libraries of the
+   operating system. Everything else has to be listed, such as the worker's own
+   code and a Python that is not part of the system.
+2. Each worker gets an empty private directory. It is the worker's working
+   directory, and `HOME` and `TMPDIR` point to it. It is deleted when the worker
+   is gone.
+3. Paths must be absolute and must exist. `/` is refused. The program in
+   `command` must be an absolute path or a name to find in `PATH`, and paths among
+   its arguments must be absolute.
+4. A worker cannot signal or debug the proxy or other processes. With `network`
+   on, it still cannot reach Unix sockets by their path.
+5. The proxy tries the sandbox once at startup. If it does not work,
+   for example because it belongs to another operating system, the proxy exits with
+   an error. It never falls back to another sandbox or to none.
+6. `sandbox-exec`: on macOS every process can read the environment that the user's other processes
+   were started with, sandboxed or not. The proxy therefore refuses to start with
+   this sandbox while its own environment has `TEMPORAL_API_KEY`,
+   `TEMPORAL_TLS_CLIENT_KEY_DATA` or a `TEMPORAL_GRPC_META_*` variable. These
+   belong in `temporal.toml`, which the worker cannot read unless it is listed.
+7. `bubblewrap`: the worker sees only its own processes, and is killed when the proxy
+   dies for whatever reason.
+
+## 3. Polling and dispatch
+
+The proxy polls the server itself and hands each task to someone who waits for
+one: in `pool` mode a worker poll, in `per-task` mode a free place for another
+process. Activities and Nexus are handled separately and by the same rules.
+
+1. A task goes to whoever has waited longest. In `pool` mode that is the oldest
+   open worker poll across all processes. Which server poll returned the task
+   does not matter.
+2. The proxy opens a server poll only while more are waiting than there are open
+   server polls, up to `max_concurrent_polls`. It opens none while nobody waits,
+   so tasks stay on the task queue for other workers.
+3. Everything in a server poll comes from the proxy's configuration. Whatever a
+   worker put into its poll is ignored.
+4. A worker poll is never answered with an empty response or with a server error.
+   It waits until there is a task for it. Polls for a kind that is turned off
+   wait until the worker exits.
+5. Server polls belong to the proxy, not to a worker process, and stay open when
+   a worker goes away. If such a poll returns a task while nobody waits, the task
+   is reported to the server as in section 6. The proxy never keeps a task for
+   later.
+6. A task that was matched to a worker poll but not sent before the worker was
+   gone is reported in the same way.
+7. After a failed server poll, the proxy waits 100ms before the next, doubling up
+   to 10s while polls keep failing. Workers do not see the failure.
+
+## 4. Task ownership
+
+1. The proxy records the token of every task it hands to a worker process.
+2. It accepts a heartbeat or a response only for a token held by that process and
+   of the matching kind. A response releases the token. Anything else is answered
+   with `NOT_FOUND` and not sent to the server.
+3. From a worker's heartbeat or response the proxy takes only the token and the
+   outcome: result, failure, cause or details. It fills in the namespace,
+   identity, deployment version (if configured) and routing fields itself.
+4. The server's answer to a heartbeat, including cancel, pause and reset
+   requests, and to a response goes back to the worker.
+5. A call the proxy does not know is answered with `UNIMPLEMENTED`.
+
+## 5. Timeouts
+
+1. An activity's deadline is the smaller of its start-to-close timeout and what
+   is left of its schedule-to-close timeout, plus `timeout_grace`.
+2. An activity with a heartbeat timeout also has to heartbeat within that timeout
+   plus `timeout_grace`.
+3. A Nexus task's deadline is its `Request-Timeout`, or 60s if it has none,
+   plus `timeout_grace`.
+4. Deadlines count from when the proxy received the task from the server. In
+   `per-task` mode this includes the time to start the process.
+5. When a task passes its deadline, the proxy kills the worker process. It does
+   not report that task, because the server has already timed it out.
+
+## 6. Lost workers
+
+When a worker process exits or is killed, every task it held, except one
+that ran out of time (5.5), is reported to the server as a retryable failure:
+
+- activities fail with an application failure of type `SecureActivityWorkerLost`;
+- Nexus tasks fail with a retryable `INTERNAL` handler error.
+
+Such a failure counts as an attempt of the task's retry policy.
+
+## 7. Shutdown
+
+On the first SIGINT or SIGTERM:
+
+1. The proxy opens no more server polls and does not restart pool workers.
+2. If the namespace supports it, the proxy asks the server to complete the open
+   polls and waits up to 5s for them. Tasks they return are dispatched as usual.
+   Otherwise, and after the 5s, it cancels them. A task the server hands out at
+   the moment of a cancelled poll is retried only after its timeout.
+3. Then it sends `Shutdown` to the pool workers and keeps serving their
+   heartbeats and responses until they exit. A `per-task` worker finishes its
+   task and exits as usual.
+4. Workers still running `shutdown_grace` after the signal are killed.
+5. Tasks a worker still held are reported as in section 6.
+6. The proxy exits with status 0.
+
+A second signal makes the proxy exit at once with status 130.
+
+## 8. Not covered yet
+
+- **No sandbox by default:** without a `[sandbox]` section the worker can use the
+  network and read any file the proxy's user can, including `temporal.toml` and
+  TLS keys, and it can look up the proxy's environment.
+- **Resources:** there is no limit on CPU, memory, disk space, or how many worker
+  polls and so tasks a pool worker can hold.
+- **Network:** it is all or nothing. A worker with network access can also connect
+  to services on the same machine and to the Temporal server. On Linux that
+  includes abstract Unix sockets, which have a name but no path.
+- **macOS:** the sandbox is for development. Apple has deprecated `sandbox-exec`.
+  A worker can read the environment of the user's other programs (2.4). A process
+  that leaves the worker's process group outlives it, though it stays in the
+  sandbox.
+- **Linux kernel:** system calls are not filtered, so a kernel bug can be a way
+  out of the sandbox.
+- **Orphans:** if the proxy crashes, gets SIGKILL or a second signal, it does not
+  kill its workers, except in the Linux sandbox. Their stdin closes, which makes a
+  well-behaved worker exit.

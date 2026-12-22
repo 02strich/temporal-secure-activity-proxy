@@ -1,0 +1,312 @@
+//! The proxy's own config file: what to serve and which worker to run. How to reach the server is
+//! not in here; that comes from the SDK's environment configuration.
+
+use crate::tasks::parse_nexus_duration;
+use anyhow::{Context, ensure};
+use serde::{Deserialize, Deserializer, de::Error};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// How long a worker process lives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Lifecycle {
+    /// A fixed number of processes that each serve many tasks and are restarted when they exit.
+    #[default]
+    Pool,
+    /// One process for each task, started when the task arrives.
+    PerTask,
+}
+
+/// What confines the workers. The proxy never picks one itself, not even by operating system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxType {
+    /// The sandbox of macOS.
+    SandboxExec,
+    /// `bwrap` on Linux.
+    Bubblewrap,
+}
+
+/// The sandbox, and what a worker may use in it besides the programs and libraries of the operating
+/// system.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub r#type: SandboxType,
+    /// Files and directories the worker can read.
+    #[serde(default)]
+    pub read: Vec<PathBuf>,
+    /// Files and directories the worker can read and change.
+    #[serde(default)]
+    pub write: Vec<PathBuf>,
+    #[serde(default)]
+    pub network: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub task_queue: String,
+    /// The worker program and its arguments. Not run through a shell.
+    pub command: Vec<String>,
+    /// Names of the proxy's environment variables that the worker gets. It gets no others.
+    #[serde(default = "default_pass_env")]
+    pub pass_env: Vec<String>,
+    /// Without it, workers are not confined.
+    pub sandbox: Option<SandboxConfig>,
+
+    #[serde(default)]
+    pub lifecycle: Lifecycle,
+    /// Number of worker processes. Only for [Lifecycle::Pool].
+    pub pool_size: Option<usize>,
+    /// Most tasks, and so processes, at once for each of activities and Nexus. Only for
+    /// [Lifecycle::PerTask].
+    pub max_concurrent_tasks: Option<usize>,
+
+    /// Set together with the version to take only the tasks the server routes to that version.
+    pub deployment_name: Option<String>,
+    /// The build ID of the worker deployment version.
+    pub deployment_version: Option<String>,
+
+    #[serde(default = "enabled")]
+    pub activities: bool,
+    #[serde(default = "enabled")]
+    pub nexus: bool,
+    /// Most server polls open at once, for each of activities and Nexus.
+    #[serde(default = "default_max_concurrent_polls")]
+    pub max_concurrent_polls: usize,
+    /// Time a task may run past its timeout before the proxy kills its worker.
+    #[serde(default = "five_seconds", deserialize_with = "duration")]
+    pub timeout_grace: Duration,
+    /// Time the worker has to send Ready after it starts.
+    #[serde(default = "thirty_seconds", deserialize_with = "duration")]
+    pub startup_timeout: Duration,
+    /// Time a worker has to exit: after SIGINT or SIGTERM, and in [Lifecycle::PerTask] after its
+    /// task.
+    #[serde(default = "thirty_seconds", deserialize_with = "duration")]
+    pub shutdown_grace: Duration,
+}
+
+impl Config {
+    pub fn pool_size(&self) -> usize {
+        self.pool_size.unwrap_or(1)
+    }
+
+    pub fn max_concurrent_tasks(&self) -> usize {
+        self.max_concurrent_tasks.unwrap_or(10)
+    }
+
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("in config file {}", path.display()))
+    }
+
+    fn parse(text: &str) -> anyhow::Result<Self> {
+        let config: Self = toml::from_str(text)?;
+        for (name, value) in [
+            ("task_queue", Some(&config.task_queue)),
+            ("deployment_name", config.deployment_name.as_ref()),
+            ("deployment_version", config.deployment_version.as_ref()),
+        ] {
+            ensure!(
+                value.is_none_or(|v| !v.trim().is_empty()),
+                "{name} must not be empty"
+            );
+        }
+        ensure!(
+            config.deployment_name.is_some() == config.deployment_version.is_some(),
+            "deployment_name and deployment_version go together"
+        );
+        ensure!(
+            config.command.first().is_some_and(|c| !c.is_empty()),
+            "command must name the worker program"
+        );
+        for name in &config.pass_env {
+            // Also catches patterns such as `LC_*`, which would otherwise just match nothing.
+            ensure!(
+                is_env_name(name),
+                "pass_env: {name:?} is not the name of an environment variable"
+            );
+            ensure!(
+                !name.starts_with("TEMPORAL_"),
+                "pass_env: {name} is not allowed, because TEMPORAL_ variables give access to the server"
+            );
+        }
+        if let Some(sandbox) = &config.sandbox {
+            for path in sandbox.read.iter().chain(&sandbox.write) {
+                ensure!(
+                    path.is_absolute(),
+                    "sandbox: {path:?} must be an absolute path"
+                );
+                ensure!(
+                    path.parent().is_some(),
+                    "sandbox: allowing {path:?} would allow everything"
+                );
+            }
+            // The worker's working directory is not the proxy's.
+            let program = Path::new(&config.command[0]);
+            ensure!(
+                program.is_absolute() || program.components().count() == 1,
+                "command: {program:?} must be an absolute path or a name to find in PATH when there is a sandbox"
+            );
+        }
+        ensure!(
+            config.activities || config.nexus,
+            "activities and nexus are both false, which leaves the worker nothing to do"
+        );
+        for (name, value) in [
+            ("max_concurrent_polls", config.max_concurrent_polls),
+            ("pool_size", config.pool_size()),
+            ("max_concurrent_tasks", config.max_concurrent_tasks()),
+        ] {
+            ensure!(value > 0, "{name} must be at least 1");
+        }
+        ensure!(
+            config.lifecycle == Lifecycle::Pool || config.pool_size.is_none(),
+            "pool_size only applies to lifecycle = \"pool\""
+        );
+        ensure!(
+            config.lifecycle == Lifecycle::PerTask || config.max_concurrent_tasks.is_none(),
+            "max_concurrent_tasks only applies to lifecycle = \"per-task\""
+        );
+        Ok(config)
+    }
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// What common programs need to be found and to run, and nothing likely to be a secret.
+fn default_pass_env() -> Vec<String> {
+    ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"]
+        .map(String::from)
+        .to_vec()
+}
+
+fn is_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn default_max_concurrent_polls() -> usize {
+    5
+}
+
+fn five_seconds() -> Duration {
+    Duration::from_secs(5)
+}
+
+fn thirty_seconds() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let s = String::deserialize(d)?;
+    parse_nexus_duration(&s)
+        .ok_or_else(|| D::Error::custom(format!("invalid duration {s:?}, use e.g. 500ms, 5s, 2m")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUIRED: &str = r#"
+        task_queue = "untrusted"
+        command = ["python", "worker.py"]
+    "#;
+
+    const SANDBOX: &str = "[sandbox]\ntype = \"bubblewrap\"";
+
+    #[test]
+    fn optional_settings_override_defaults() {
+        let config = Config::parse(&format!(
+            "{REQUIRED}\nnexus = false\ntimeout_grace = \"1.5s\""
+        ))
+        .unwrap();
+        assert!(config.activities && !config.nexus);
+        assert_eq!(config.timeout_grace, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn deployment_name_and_version_go_together() {
+        const NAME: &str = "deployment_name = \"d\"";
+        const VERSION: &str = "deployment_version = \"v1\"";
+        for (extra, ok) in [
+            (String::new(), true),
+            (format!("{NAME}\n{VERSION}"), true),
+            (NAME.to_string(), false),
+            (VERSION.to_string(), false),
+        ] {
+            let config = Config::parse(&format!("{REQUIRED}\n{extra}"));
+            assert_eq!(config.is_ok(), ok, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_settings_of_the_other_lifecycle() {
+        for (extra, want) in [
+            ("", Some(Lifecycle::Pool)),
+            ("lifecycle = \"pool\"\npool_size = 3", Some(Lifecycle::Pool)),
+            (
+                "lifecycle = \"per-task\"\nmax_concurrent_tasks = 3",
+                Some(Lifecycle::PerTask),
+            ),
+            ("lifecycle = \"per-task\"\npool_size = 3", None),
+            ("max_concurrent_tasks = 3", None),
+            ("pool_size = 0", None),
+        ] {
+            let config = Config::parse(&format!("{REQUIRED}\n{extra}"));
+            assert_eq!(config.ok().map(|c| c.lifecycle), want, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_incomplete_or_unknown_settings() {
+        for (text, want) in [
+            (REQUIRED.replace("\"untrusted\"", "\"\""), "task_queue"),
+            (
+                REQUIRED.replace("task_queue = \"untrusted\"", ""),
+                "task_queue",
+            ),
+            (REQUIRED.replace("\"python\", \"worker.py\"", ""), "command"),
+            (format!("{REQUIRED}\naddress = \"x:7233\""), "address"),
+            (format!("{REQUIRED}\ntimeout_grace = \"soon\""), "soon"),
+            (format!("{REQUIRED}\npass_env = [\"LC_*\"]"), "LC_*"),
+            (
+                format!("{REQUIRED}\npass_env = [\"TEMPORAL_API_KEY\"]"),
+                "TEMPORAL_API_KEY",
+            ),
+            (
+                format!("{REQUIRED}\n{SANDBOX}\nread = [\"lib\"]"),
+                "absolute",
+            ),
+            (
+                format!("{REQUIRED}\n{SANDBOX}\nwrite = [\"/\"]"),
+                "everything",
+            ),
+            (format!("{REQUIRED}\n{SANDBOX}\nnetwrok = true"), "netwrok"),
+            (
+                format!("{}\n{SANDBOX}", REQUIRED.replace("python", "bin/python")),
+                "bin/python",
+            ),
+            (format!("{REQUIRED}\n[sandbox]\nnetwork = true"), "type"),
+            (
+                format!("{REQUIRED}\n[sandbox]\ntype = \"auto\""),
+                "bubblewrap",
+            ),
+            (
+                format!("{REQUIRED}\nactivities = false\nnexus = false"),
+                "nothing to do",
+            ),
+        ] {
+            let err = format!("{:#}", Config::parse(&text).unwrap_err());
+            assert!(err.contains(want), "{err:?} does not mention {want:?}");
+        }
+    }
+}

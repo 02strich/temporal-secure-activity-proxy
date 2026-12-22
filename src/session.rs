@@ -1,125 +1,236 @@
-//! One worker process: spawn it, shake hands, and serve its calls until it exits or is killed.
+//! One worker process: start it, shake hands, and serve its calls until it exits or is killed.
 
 use crate::{
     codec::{read_frame, write_frame},
-    tasks::{InFlight, InFlightMap, TaskKind, activity_lost, nexus_lost},
+    config::Config,
+    dispatch::{Dispatcher, Response, Task, TaskReceiver, TaskSender},
+    launcher::{Launched, Launcher, RunningWorker},
+    server::Server,
+    tasks::{InFlight, InFlightMap, TaskKind},
 };
-use std::{process::Stdio, time::Duration};
-use temporalio_client::{Connection, tonic};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant as StdInstant},
+};
+use temporalio_client::tonic::Status;
 use temporalio_common::protos::{
     coresdk::stdio::{
         Call, Error as StdioError, Frame, Hello, Ready, Reply, Shutdown, call, frame, reply,
     },
-    temporal::api::{
-        enums::v1::TaskQueueKind, taskqueue::v1::TaskQueue,
-        workflowservice::v1::DescribeNamespaceResponse,
-    },
+    temporal::api::workflowservice::v1::DescribeNamespaceResponse,
 };
 use tokio::{
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncRead, AsyncWrite},
     sync::mpsc,
     task::JoinSet,
-    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Status};
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument, debug, error, info, info_span, warn};
 
 /// The stdio protocol version this host speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Everything a session needs that outlives one worker process.
 pub struct Ctx {
-    pub connection: Connection,
-    pub namespace: String,
-    pub task_queue: String,
-    pub identity: String,
+    pub config: Config,
+    pub server: Server,
+    pub dispatcher: Arc<Dispatcher<Server>>,
+    pub launcher: Arc<dyn Launcher>,
     pub namespace_info: DescribeNamespaceResponse,
-    pub activities: bool,
-    pub nexus: bool,
-    pub command: Vec<String>,
-    pub startup_timeout: Duration,
-    pub timeout_grace: Duration,
-    pub nexus_default_timeout: Duration,
-    pub shutdown_grace: Duration,
+    pub shutdown: ShutdownSignal,
+}
+
+/// The proxy's own shutdown. The grace period runs from the signal for every worker.
+#[derive(Default)]
+pub struct ShutdownSignal {
+    requested: CancellationToken,
+    requested_at: OnceLock<Instant>,
+}
+
+impl ShutdownSignal {
+    pub fn request(&self) {
+        self.requested_at.get_or_init(Instant::now);
+        self.requested.cancel();
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.requested.is_cancelled()
+    }
+
+    /// Waits for the signal and returns when it came.
+    pub async fn requested(&self) -> Instant {
+        self.requested.cancelled().await;
+        *self.requested_at.get().expect("set before the signal")
+    }
 }
 
 /// How a session ended.
 pub enum End {
     /// The host asked the worker to shut down and it is gone.
     ShutDown,
-    /// The worker exited, broke the protocol or was killed. The supervisor starts a new one.
+    /// The worker exited, broke the protocol or was killed.
     Lost(String),
 }
 
 type CallResult = Result<reply::Result, Status>;
 
-pub async fn run(ctx: &Ctx, shutdown: &CancellationToken) -> End {
-    let mut child = match Command::new(&ctx.command[0])
-        .args(&ctx.command[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        // Its own process group, so a Ctrl-C at the terminal reaches only the host, which then
-        // drains the worker instead of losing its tasks.
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return End::Lost(format!("could not start {:?}: {e}", ctx.command[0])),
+/// Runs a pool worker, which gets tasks as the dispatcher has them until it exits.
+pub async fn run_pooled(ctx: &Ctx) -> End {
+    let limit = StartLimit {
+        ready_by: Instant::now() + ctx.config.startup_timeout,
+        // It has no task yet, so there is no reason to wait for it.
+        grace: Duration::ZERO,
     };
-    let pid = child.id().unwrap_or_default();
-    info!(pid, "Started worker process");
+    match start(ctx, &limit).await {
+        Ok((session, id)) => {
+            let span = info_span!("worker", id);
+            session.run(limit).instrument(span).await
+        }
+        Err(end) => {
+            if let End::Lost(reason) = &end {
+                warn!("Worker process lost: {reason}");
+            }
+            end
+        }
+    }
+}
+
+/// Runs a worker for one task and returns once the process is gone.
+pub async fn run_for_task(ctx: &Ctx, task: Task) {
+    let token = task.response.token().to_vec();
+    let ready_by = Instant::now() + ctx.config.startup_timeout;
+    let limit = StartLimit {
+        // Starting the worker counts against the task's deadline.
+        ready_by: task
+            .inflight
+            .next_deadline()
+            .map_or(ready_by, |d| ready_by.min(d.into())),
+        grace: ctx.config.shutdown_grace,
+    };
+    match start(ctx, &limit).await {
+        Ok((mut session, id)) => {
+            session.inflight.insert(token, task.inflight);
+            session.assignment = Some(Assignment {
+                undelivered: Some(task.response),
+            });
+            let span = info_span!("worker", id);
+            session.run(limit).instrument(span).await;
+        }
+        Err(end) => {
+            let reason = match end {
+                End::Lost(reason) => reason,
+                End::ShutDown => "the proxy shut down before it started".to_string(),
+            };
+            ctx.server.report_lost(token, task.inflight, &reason).await;
+        }
+    }
+}
+
+/// How long a worker has from its launch until it is ready.
+struct StartLimit {
+    ready_by: Instant,
+    /// Time it still gets when the proxy shuts down.
+    grace: Duration,
+}
+
+enum NotReady {
+    Late,
+    ShutDown,
+}
+
+impl StartLimit {
+    async fn apply<T>(&self, ctx: &Ctx, step: impl Future<Output = T>) -> Result<T, NotReady> {
+        let shut_down = async { sleep_until(ctx.shutdown.requested().await + self.grace).await };
+        tokio::select! {
+            r = timeout_at(self.ready_by, step) => r.map_err(|_| NotReady::Late),
+            _ = shut_down => Err(NotReady::ShutDown),
+        }
+    }
+}
+
+/// Launches a worker. Returns its session and the id to log it under.
+async fn start<'a>(ctx: &'a Ctx, limit: &StartLimit) -> Result<(Session<'a>, String), End> {
+    let Launched {
+        id,
+        input,
+        output,
+        worker,
+    } = match limit.apply(ctx, ctx.launcher.launch()).await {
+        Ok(Ok(launched)) => launched,
+        Ok(Err(e)) => return Err(End::Lost(format!("{e:#}"))),
+        Err(NotReady::Late) => return Err(End::Lost("it did not start in time".to_string())),
+        Err(NotReady::ShutDown) => return Err(End::ShutDown),
+    };
+    info!(id, "Started worker process");
 
     let (out_tx, out_rx) = mpsc::unbounded_channel();
-    tokio::spawn(write_loop(child.stdin.take().expect("piped stdin"), out_rx));
+    tokio::spawn(write_loop(input, out_rx));
     let (in_tx, in_rx) = mpsc::channel(64);
-    tokio::spawn(read_loop(child.stdout.take().expect("piped stdout"), in_tx));
+    tokio::spawn(read_loop(output, in_tx));
 
-    let mut session = Session {
+    let (tasks_tx, tasks_rx) = mpsc::unbounded_channel();
+
+    let session = Session {
         ctx,
-        child,
+        worker,
         out_tx: Some(out_tx),
         in_rx,
         input_open: true,
         inflight: InFlightMap::new(),
-        polls: JoinSet::new(),
+        assignment: None,
+        tasks_tx,
+        tasks_rx,
+        closing: JoinSet::new(),
         calls: JoinSet::new(),
         reports: JoinSet::new(),
-        held_polls: Vec::new(),
+        told_to_exit: false,
         drain_deadline: None,
     };
-    let end = session.serve(shutdown).await;
-    session.finish(&end).await;
-    end
+    Ok((session, id))
+}
+
+/// What a worker that runs for a single task is there for.
+struct Assignment {
+    /// The task until the worker polls for it.
+    undelivered: Option<Response>,
 }
 
 struct Session<'a> {
     ctx: &'a Ctx,
-    child: Child,
-    /// Dropping it closes the worker's stdin once queued frames are written.
+    worker: Box<dyn RunningWorker>,
+    /// Dropping it closes the worker's input once queued frames are written.
     out_tx: Option<mpsc::UnboundedSender<Frame>>,
     in_rx: mpsc::Receiver<Frame>,
     input_open: bool,
     inflight: InFlightMap,
-    /// Server polls on the worker's behalf. Each yields the worker's call id and a task.
-    polls: JoinSet<(u64, CallResult)>,
+    /// Set if the worker runs for a single task instead of serving the dispatcher.
+    assignment: Option<Assignment>,
+    /// Given to the dispatcher with each poll of this worker.
+    tasks_tx: TaskSender,
+    tasks_rx: TaskReceiver,
+    /// Set while the dispatcher closes, before the worker is told to shut down.
+    closing: JoinSet<()>,
     /// Heartbeats and responses forwarded to the server.
     calls: JoinSet<(u64, CallResult)>,
     /// Failures the host reports itself for tasks of a lost worker.
     reports: JoinSet<()>,
-    /// Polls for a task kind this host does not serve, or that came in while draining. They
-    /// stay open until the worker exits.
-    held_polls: Vec<u64>,
+    told_to_exit: bool,
     drain_deadline: Option<Instant>,
 }
 
 impl Session<'_> {
-    async fn serve(&mut self, shutdown: &CancellationToken) -> End {
-        if let Err(end) = self.handshake(shutdown).await {
+    async fn run(mut self, limit: StartLimit) -> End {
+        let end = self.serve(limit).await;
+        self.finish(&end).await;
+        end
+    }
+
+    async fn serve(&mut self, limit: StartLimit) -> End {
+        if let Err(end) = self.handshake(limit).await {
             return end;
         }
+        let ctx = self.ctx;
         let mut tick = interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -135,18 +246,24 @@ impl Session<'_> {
                         self.input_open = false;
                     }
                 },
-                Some(done) = self.polls.join_next(), if !self.polls.is_empty() => {
-                    if let Ok((id, result)) = done {
-                        self.on_poll_result(id, result);
-                    }
+                Some((id, task)) = self.tasks_rx.recv() => self.on_task(id, task),
+                Some(_) = self.closing.join_next(), if !self.closing.is_empty() => {
+                    self.shut_down_worker();
                 }
                 Some(done) = self.calls.join_next(), if !self.calls.is_empty() => {
                     if let Ok((id, result)) = done {
                         self.reply(id, result);
                     }
+                    let done = self.inflight.is_empty() && self.calls.is_empty();
+                    if done && self.assignment.is_some() && !self.told_to_exit {
+                        self.shut_down_worker();
+                        let deadline = Instant::now() + ctx.config.shutdown_grace;
+                        self.drain_deadline =
+                            Some(self.drain_deadline.map_or(deadline, |d| d.min(deadline)));
+                    }
                 }
                 _ = tick.tick() => {
-                    let now = std::time::Instant::now();
+                    let now = StdInstant::now();
                     let expired = self
                         .inflight
                         .iter()
@@ -157,8 +274,12 @@ impl Session<'_> {
                         return self.kill(&format!("{} exceeded {why}", task.label)).await;
                     }
                 }
-                _ = shutdown.cancelled(), if self.drain_deadline.is_none() => {
-                    self.start_drain();
+                at = ctx.shutdown.requested(), if self.drain_deadline.is_none() => {
+                    self.drain_deadline = Some(at + ctx.config.shutdown_grace);
+                    // A worker with a single task is told to exit once that is done, as always.
+                    if self.assignment.is_none() {
+                        self.finish_polls();
+                    }
                 }
                 _ = sleep_until(self.drain_deadline.unwrap_or_else(Instant::now)),
                     if self.drain_deadline.is_some() =>
@@ -170,14 +291,14 @@ impl Session<'_> {
                         e => e,
                     };
                 }
-                status = self.child.wait() => {
+                status = self.worker.wait() => {
                     let status = status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
                     // Serve whatever the worker wrote before it exited.
                     while let Ok(frame) = self.in_rx.try_recv() {
                         let _ = self.on_frame(frame);
                     }
                     if self.drain_deadline.is_some() {
-                        info!(%status, "Worker exited after shutdown");
+                        info!(%status, "Worker exited");
                         self.fail_inflight("it exited during shutdown");
                         return End::ShutDown;
                     }
@@ -189,26 +310,23 @@ impl Session<'_> {
         }
     }
 
-    async fn handshake(&mut self, shutdown: &CancellationToken) -> Result<(), End> {
+    async fn handshake(&mut self, limit: StartLimit) -> Result<(), End> {
         self.send(frame::Kind::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
-            namespace: self.ctx.namespace.clone(),
-            task_queue: self.ctx.task_queue.clone(),
-            identity: self.ctx.identity.clone(),
+            namespace: self.ctx.server.namespace.clone(),
+            task_queue: self.ctx.server.task_queue.clone(),
+            identity: self.ctx.server.identity.clone(),
             namespace_info: Some(self.ctx.namespace_info.clone()),
             capabilities: vec![],
         }));
-        let ready = tokio::select! {
-            r = timeout(self.ctx.startup_timeout, wait_ready(&mut self.in_rx)) => r,
-            _ = shutdown.cancelled() => {
+        let ready = match limit.apply(self.ctx, wait_ready(&mut self.in_rx)).await {
+            Ok(Some(ready)) => ready,
+            Ok(None) => return Err(self.kill("it closed its output before sending Ready").await),
+            Err(NotReady::Late) => return Err(self.kill("it did not send Ready in time").await),
+            Err(NotReady::ShutDown) => {
                 let _ = self.kill("the host shut down during the handshake").await;
                 return Err(End::ShutDown);
             }
-        };
-        let ready = match ready {
-            Ok(Some(ready)) => ready,
-            Ok(None) => return Err(self.kill("it closed its output before sending Ready").await),
-            Err(_) => return Err(self.kill("it did not send Ready in time").await),
         };
         if ready.protocol_version != PROTOCOL_VERSION {
             let reason = format!(
@@ -241,8 +359,6 @@ impl Session<'_> {
 
     fn on_call(&mut self, call: Call) {
         let Call { id, request } = call;
-        let ctx = self.ctx;
-        let svc = || ctx.connection.workflow_service();
         let Some(request) = request else {
             // A call this host cannot decode: a newer worker using an optional call.
             self.reply(
@@ -253,205 +369,129 @@ impl Session<'_> {
             );
             return;
         };
+        let server = self.ctx.server.clone();
         match request {
-            call::Request::PollActivityTask(mut req) => {
-                if !ctx.activities || self.drain_deadline.is_some() {
-                    self.held_polls.push(id);
-                    return;
-                }
-                req.namespace = ctx.namespace.clone();
-                req.identity = ctx.identity.clone();
-                req.task_queue = Some(self.task_queue());
-                let mut svc = svc();
-                self.polls.spawn(async move {
-                    loop {
-                        match svc
-                            .poll_activity_task_queue(tonic::Request::new(req.clone()))
-                            .await
-                        {
-                            Ok(r) if r.get_ref().task_token.is_empty() => continue,
-                            Ok(r) => {
-                                return (id, Ok(reply::Result::PollActivityTask(r.into_inner())));
-                            }
-                            Err(e) => return (id, Err(e)),
-                        }
+            // What the worker put into a poll is ignored: the proxy polls with its own settings.
+            call::Request::PollActivityTask(_) => self.on_poll(id, TaskKind::Activity),
+            call::Request::PollNexusTask(_) => self.on_poll(id, TaskKind::Nexus),
+            call::Request::RecordActivityTaskHeartbeat(req) => {
+                let resource_id = match self.inflight.get_mut(&req.task_token) {
+                    Some(task) if task.kind == TaskKind::Activity => {
+                        task.heartbeat();
+                        task.resource_id.clone()
                     }
-                });
-            }
-            call::Request::PollNexusTask(mut req) => {
-                if !ctx.nexus || self.drain_deadline.is_some() {
-                    self.held_polls.push(id);
-                    return;
-                }
-                req.namespace = ctx.namespace.clone();
-                req.identity = ctx.identity.clone();
-                req.task_queue = Some(self.task_queue());
-                let mut svc = svc();
-                self.polls.spawn(async move {
-                    loop {
-                        match svc
-                            .poll_nexus_task_queue(tonic::Request::new(req.clone()))
-                            .await
-                        {
-                            Ok(r) if r.get_ref().task_token.is_empty() => continue,
-                            Ok(r) => return (id, Ok(reply::Result::PollNexusTask(r.into_inner()))),
-                            Err(e) => return (id, Err(e)),
-                        }
-                    }
-                });
-            }
-            call::Request::RecordActivityTaskHeartbeat(mut req) => {
-                match self.inflight.get_mut(&req.task_token) {
-                    Some(task) if task.kind == TaskKind::Activity => task.heartbeat(),
                     _ => return self.reply(id, Err(unknown_token())),
-                }
-                req.namespace = ctx.namespace.clone();
-                req.identity = ctx.identity.clone();
-                let mut svc = svc();
+                };
                 self.calls.spawn(async move {
-                    let r = svc
-                        .record_activity_task_heartbeat(tonic::Request::new(req))
-                        .await;
-                    (
-                        id,
-                        r.map(|r| reply::Result::RecordActivityTaskHeartbeat(r.into_inner())),
-                    )
+                    let task = (req.task_token.clone(), resource_id);
+                    let r = server.heartbeat(task, req).await;
+                    (id, r.map(reply::Result::RecordActivityTaskHeartbeat))
                 });
             }
-            call::Request::RespondActivityTaskCompleted(mut req) => {
-                if !self.take(&req.task_token, TaskKind::Activity) {
+            call::Request::RespondActivityTaskCompleted(req) => {
+                let Some(task) = self.take(&req.task_token, TaskKind::Activity) else {
                     return self.reply(id, Err(unknown_token()));
-                }
-                req.namespace = ctx.namespace.clone();
-                req.identity = ctx.identity.clone();
-                let mut svc = svc();
+                };
                 self.calls.spawn(async move {
-                    let r = svc
-                        .respond_activity_task_completed(tonic::Request::new(req))
-                        .await;
-                    (
-                        id,
-                        r.map(|r| reply::Result::RespondActivityTaskCompleted(r.into_inner())),
-                    )
+                    let r = server.complete_activity(task, req).await;
+                    (id, r.map(reply::Result::RespondActivityTaskCompleted))
                 });
             }
-            call::Request::RespondActivityTaskFailed(mut req) => {
-                if !self.take(&req.task_token, TaskKind::Activity) {
+            call::Request::RespondActivityTaskFailed(req) => {
+                let Some(task) = self.take(&req.task_token, TaskKind::Activity) else {
                     return self.reply(id, Err(unknown_token()));
-                }
-                req.namespace = ctx.namespace.clone();
-                req.identity = ctx.identity.clone();
-                let mut svc = svc();
+                };
                 self.calls.spawn(async move {
-                    let r = svc
-                        .respond_activity_task_failed(tonic::Request::new(req))
-                        .await;
-                    (
-                        id,
-                        r.map(|r| reply::Result::RespondActivityTaskFailed(r.into_inner())),
-                    )
+                    let r = server.fail_activity(task, req).await;
+                    (id, r.map(reply::Result::RespondActivityTaskFailed))
                 });
             }
-            call::Request::RespondActivityTaskCanceled(mut req) => {
-                if !self.take(&req.task_token, TaskKind::Activity) {
+            call::Request::RespondActivityTaskCanceled(req) => {
+                let Some(task) = self.take(&req.task_token, TaskKind::Activity) else {
                     return self.reply(id, Err(unknown_token()));
-                }
-                req.namespace = ctx.namespace.clone();
-                req.identity = ctx.identity.clone();
-                let mut svc = svc();
+                };
                 self.calls.spawn(async move {
-                    let r = svc
-                        .respond_activity_task_canceled(tonic::Request::new(req))
-                        .await;
-                    (
-                        id,
-                        r.map(|r| reply::Result::RespondActivityTaskCanceled(r.into_inner())),
-                    )
+                    let r = server.cancel_activity(task, req).await;
+                    (id, r.map(reply::Result::RespondActivityTaskCanceled))
                 });
             }
-            call::Request::RespondNexusTaskCompleted(mut req) => {
-                if !self.take(&req.task_token, TaskKind::Nexus) {
+            call::Request::RespondNexusTaskCompleted(req) => {
+                let Some(task) = self.take(&req.task_token, TaskKind::Nexus) else {
                     return self.reply(id, Err(unknown_token()));
-                }
-                req.namespace = ctx.namespace.clone();
-                req.identity = ctx.identity.clone();
-                let mut svc = svc();
+                };
                 self.calls.spawn(async move {
-                    let r = svc
-                        .respond_nexus_task_completed(tonic::Request::new(req))
-                        .await;
-                    (
-                        id,
-                        r.map(|r| reply::Result::RespondNexusTaskCompleted(r.into_inner())),
-                    )
+                    let r = server.complete_nexus(task, req).await;
+                    (id, r.map(reply::Result::RespondNexusTaskCompleted))
                 });
             }
-            call::Request::RespondNexusTaskFailed(mut req) => {
-                if !self.take(&req.task_token, TaskKind::Nexus) {
+            call::Request::RespondNexusTaskFailed(req) => {
+                let Some(task) = self.take(&req.task_token, TaskKind::Nexus) else {
                     return self.reply(id, Err(unknown_token()));
-                }
-                req.namespace = ctx.namespace.clone();
-                req.identity = ctx.identity.clone();
-                let mut svc = svc();
+                };
                 self.calls.spawn(async move {
-                    let r = svc
-                        .respond_nexus_task_failed(tonic::Request::new(req))
-                        .await;
-                    (
-                        id,
-                        r.map(|r| reply::Result::RespondNexusTaskFailed(r.into_inner())),
-                    )
+                    let r = server.fail_nexus(task, req).await;
+                    (id, r.map(reply::Result::RespondNexusTaskFailed))
                 });
             }
         }
     }
 
-    fn on_poll_result(&mut self, id: u64, result: CallResult) {
-        match &result {
-            Ok(reply::Result::PollActivityTask(task)) => {
-                let entry = InFlight::activity(task, self.ctx.timeout_grace);
-                debug!(task = %entry.label, "Handing task to worker");
-                self.inflight.insert(task.task_token.clone(), entry);
+    fn on_poll(&mut self, id: u64, kind: TaskKind) {
+        match &mut self.assignment {
+            None => self.ctx.dispatcher.wait_for_task(kind, id, &self.tasks_tx),
+            // Every other poll of a worker with a single task stays open until it exits.
+            Some(assignment) => {
+                if let Some(response) = assignment.undelivered.take_if(|r| r.kind() == kind) {
+                    self.hand_over(id, response);
+                }
             }
-            Ok(reply::Result::PollNexusTask(task)) => {
-                let entry =
-                    InFlight::nexus(task, self.ctx.nexus_default_timeout, self.ctx.timeout_grace);
-                debug!(task = %entry.label, "Handing task to worker");
-                self.inflight.insert(task.task_token.clone(), entry);
-            }
-            _ => {}
         }
-        self.reply(id, result);
+    }
+
+    fn on_task(&mut self, id: u64, task: Task) {
+        self.inflight
+            .insert(task.response.token().to_vec(), task.inflight);
+        self.hand_over(id, task.response);
+    }
+
+    /// Answers a poll of the worker with a task that is in flight.
+    fn hand_over(&self, id: u64, response: Response) {
+        if let Some(task) = self.inflight.get(response.token()) {
+            debug!(task = %task.label, "Handing task to worker");
+        }
+        let result = match response {
+            Response::Activity(t) => reply::Result::PollActivityTask(*t),
+            Response::Nexus(t) => reply::Result::PollNexusTask(*t),
+        };
+        self.reply(id, Ok(result));
     }
 
     /// Removes a task the worker is reporting, if it holds a task of that kind with that token.
-    fn take(&mut self, token: &[u8], kind: TaskKind) -> bool {
+    fn take(&mut self, token: &[u8], kind: TaskKind) -> Option<InFlight> {
         match self.inflight.get(token) {
-            Some(task) if task.kind == kind => {
-                self.inflight.remove(token);
-                true
-            }
-            _ => false,
+            Some(task) if task.kind == kind => self.inflight.remove(token),
+            _ => None,
         }
     }
 
-    fn task_queue(&self) -> TaskQueue {
-        TaskQueue {
-            name: self.ctx.task_queue.clone(),
-            kind: TaskQueueKind::Normal as i32,
-            normal_name: String::new(),
-        }
+    /// Stops polling first and tells the worker to shut down only afterwards, so that a task the
+    /// server hands out in the meantime still finds an open worker poll.
+    fn finish_polls(&mut self) {
+        info!("Finishing open server polls");
+        let dispatcher = self.ctx.dispatcher.clone();
+        self.closing.spawn(async move { dispatcher.close().await });
     }
 
-    fn start_drain(&mut self) {
+    fn shut_down_worker(&mut self) {
+        while let Ok((id, task)) = self.tasks_rx.try_recv() {
+            self.on_task(id, task);
+        }
         info!(
             in_flight = self.inflight.len(),
             "Asking the worker to finish its tasks and exit"
         );
-        // The worker drops its open polls when it drains, so nothing is waiting for these.
-        self.polls.abort_all();
+        self.told_to_exit = true;
         self.send(frame::Kind::Shutdown(Shutdown {}));
-        self.drain_deadline = Some(Instant::now() + self.ctx.shutdown_grace);
     }
 
     fn send(&self, kind: frame::Kind) {
@@ -476,7 +516,7 @@ impl Session<'_> {
     /// Kills the worker and reports its other tasks to the server as retryable failures.
     async fn kill(&mut self, reason: &str) -> End {
         self.out_tx = None;
-        if let Err(e) = self.child.kill().await {
+        if let Err(e) = self.worker.kill().await {
             error!(error = %e, "Could not kill the worker process");
         }
         self.fail_inflight(reason);
@@ -484,48 +524,25 @@ impl Session<'_> {
     }
 
     fn fail_inflight(&mut self, reason: &str) {
-        let ctx = self.ctx;
         for (token, task) in self.inflight.drain() {
-            warn!(task = %task.label, "Reporting the task as failed: {reason}");
-            let mut svc = ctx.connection.workflow_service();
-            let (ns, identity, reason) = (
-                ctx.namespace.clone(),
-                ctx.identity.clone(),
-                reason.to_string(),
-            );
-            self.reports.spawn(async move {
-                let result = match task.kind {
-                    TaskKind::Activity => svc
-                        .respond_activity_task_failed(tonic::Request::new(activity_lost(
-                            &ns, &identity, token, &reason,
-                        )))
-                        .await
-                        .map(|_| ()),
-                    TaskKind::Nexus => svc
-                        .respond_nexus_task_failed(tonic::Request::new(nexus_lost(
-                            &ns, &identity, token, &reason,
-                        )))
-                        .await
-                        .map(|_| ()),
-                };
-                if let Err(e) = result
-                    && e.code() != Code::NotFound
-                {
-                    warn!(error = %e, task = %task.label, "Could not report the task as failed");
-                }
-            });
+            let (server, reason) = (self.ctx.server.clone(), reason.to_string());
+            self.reports
+                .spawn(async move { server.report_lost(token, task, &reason).await });
         }
     }
 
-    /// Stops polling for this worker and lets responses already on their way to the server land.
-    async fn finish(&mut self, end: &End) {
+    /// Reports tasks the worker never got and lets responses already on their way to the server
+    /// land.
+    async fn finish(mut self, end: &End) {
         self.out_tx = None;
-        self.polls.abort_all();
+        self.ctx.dispatcher.detach(&self.tasks_tx);
+        while let Ok((_, task)) = self.tasks_rx.try_recv() {
+            self.inflight
+                .insert(task.response.token().to_vec(), task.inflight);
+        }
+        self.fail_inflight("it was gone before it got the task");
         if let End::Lost(reason) = end {
             warn!("Worker process lost: {reason}");
-        }
-        if !self.held_polls.is_empty() {
-            debug!(count = self.held_polls.len(), "Dropping held polls");
         }
         let pending = async {
             while self.calls.join_next().await.is_some() {}
@@ -550,9 +567,9 @@ async fn wait_ready(in_rx: &mut mpsc::Receiver<Frame>) -> Option<Ready> {
     }
 }
 
-async fn read_loop(mut stdout: ChildStdout, tx: mpsc::Sender<Frame>) {
+async fn read_loop(mut output: impl AsyncRead + Unpin, tx: mpsc::Sender<Frame>) {
     loop {
-        match read_frame(&mut stdout).await {
+        match read_frame(&mut output).await {
             Ok(Some(frame)) => {
                 if tx.send(frame).await.is_err() {
                     return;
@@ -567,9 +584,9 @@ async fn read_loop(mut stdout: ChildStdout, tx: mpsc::Sender<Frame>) {
     }
 }
 
-async fn write_loop(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<Frame>) {
+async fn write_loop(mut input: impl AsyncWrite + Unpin, mut rx: mpsc::UnboundedReceiver<Frame>) {
     while let Some(frame) = rx.recv().await {
-        if let Err(e) = write_frame(&mut stdin, &frame).await {
+        if let Err(e) = write_frame(&mut input, &frame).await {
             debug!(error = %e, "Could not write to the worker");
             return;
         }

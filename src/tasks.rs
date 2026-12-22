@@ -9,10 +9,7 @@ use temporalio_common::protos::temporal::api::{
     enums::v1::NexusHandlerErrorRetryBehavior,
     failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
     nexus::v1::{Failure as NexusFailure, HandlerError},
-    workflowservice::v1::{
-        PollActivityTaskQueueResponse, PollNexusTaskQueueResponse,
-        RespondActivityTaskFailedRequest, RespondNexusTaskFailedRequest,
-    },
+    workflowservice::v1::{PollActivityTaskQueueResponse, PollNexusTaskQueueResponse},
 };
 
 /// Failure type the host puts on activities it fails because their worker process died.
@@ -31,6 +28,10 @@ pub struct InFlight {
     pub kind: TaskKind,
     /// For logs: activity type and id, or Nexus service and operation.
     pub label: String,
+    /// Routing key for responses about an activity. Empty for Nexus.
+    pub resource_id: String,
+    /// Routing key for responses about a Nexus task. Empty for activities.
+    pub poller_group_id: String,
     /// Start-to-close, time left to schedule-to-close, or the Nexus request deadline, plus grace.
     deadline: Option<Instant>,
     /// Heartbeat timeout plus grace, restarted on each heartbeat.
@@ -69,8 +70,16 @@ impl InFlight {
             .as_ref()
             .and_then(|d| to_duration(d.seconds, d.nanos))
             .map(|t| t + grace);
+        let resource_id = task
+            .workflow_execution
+            .as_ref()
+            .map(|e| e.workflow_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| task.activity_id.clone());
         Self {
             kind: TaskKind::Activity,
+            resource_id,
+            poller_group_id: String::new(),
             label: format!(
                 "activity {} ({})",
                 task.activity_type
@@ -111,6 +120,8 @@ impl InFlight {
             .unwrap_or_else(|| "?".to_string());
         Self {
             kind: TaskKind::Nexus,
+            resource_id: String::new(),
+            poller_group_id: task.poller_group_id.clone(),
             label: format!("Nexus {operation}"),
             deadline: Some(Instant::now() + timeout + grace),
             heartbeat_timeout: None,
@@ -121,6 +132,14 @@ impl InFlight {
     pub fn heartbeat(&mut self) {
         if let Some(timeout) = self.heartbeat_timeout {
             self.heartbeat_deadline = Some(Instant::now() + timeout);
+        }
+    }
+
+    /// When the task runs out of time, unless a heartbeat extends that.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match (self.deadline, self.heartbeat_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -138,54 +157,31 @@ impl InFlight {
 
 pub type InFlightMap = HashMap<Vec<u8>, InFlight>;
 
-/// A retryable failure for an activity whose worker process the host killed or lost.
-pub fn activity_lost(
-    namespace: &str,
-    identity: &str,
-    task_token: Vec<u8>,
-    reason: &str,
-) -> RespondActivityTaskFailedRequest {
-    RespondActivityTaskFailedRequest {
-        namespace: namespace.to_string(),
-        identity: identity.to_string(),
-        task_token,
-        failure: Some(Failure {
-            message: format!("The activity's worker process stopped: {reason}"),
-            source: FAILURE_SOURCE.to_string(),
-            failure_info: Some(FailureInfo::ApplicationFailureInfo(
-                ApplicationFailureInfo {
-                    r#type: WORKER_LOST_FAILURE_TYPE.to_string(),
-                    non_retryable: false,
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }),
+/// The failure reported for an activity the proxy could not get a result for.
+pub fn activity_lost(reason: &str) -> Failure {
+    Failure {
+        message: format!("The activity's worker process stopped: {reason}"),
+        source: FAILURE_SOURCE.to_string(),
+        failure_info: Some(FailureInfo::ApplicationFailureInfo(
+            ApplicationFailureInfo {
+                r#type: WORKER_LOST_FAILURE_TYPE.to_string(),
+                non_retryable: false,
+                ..Default::default()
+            },
+        )),
         ..Default::default()
     }
 }
 
-/// A retryable handler error for a Nexus task whose worker process the host killed or lost.
-#[allow(deprecated)]
-pub fn nexus_lost(
-    namespace: &str,
-    identity: &str,
-    task_token: Vec<u8>,
-    reason: &str,
-) -> RespondNexusTaskFailedRequest {
-    RespondNexusTaskFailedRequest {
-        namespace: namespace.to_string(),
-        identity: identity.to_string(),
-        task_token,
-        error: Some(HandlerError {
-            error_type: "INTERNAL".to_string(),
-            failure: Some(NexusFailure {
-                message: format!("The Nexus handler's worker process stopped: {reason}"),
-                ..Default::default()
-            }),
-            retry_behavior: NexusHandlerErrorRetryBehavior::Retryable as i32,
+/// The handler error reported for a Nexus task the proxy could not get a result for.
+pub fn nexus_lost(reason: &str) -> HandlerError {
+    HandlerError {
+        error_type: "INTERNAL".to_string(),
+        failure: Some(NexusFailure {
+            message: format!("The Nexus handler's worker process stopped: {reason}"),
+            ..Default::default()
         }),
-        ..Default::default()
+        retry_behavior: NexusHandlerErrorRetryBehavior::Retryable as i32,
     }
 }
 
@@ -220,14 +216,6 @@ pub fn parse_nexus_duration(s: &str) -> Option<Duration> {
     (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
 }
 
-/// Parses a command line duration: the Nexus forms above, or a bare number of seconds.
-pub fn parse_cli_duration(s: &str) -> Result<Duration, String> {
-    if let Ok(secs) = s.parse::<u64>() {
-        return Ok(Duration::from_secs(secs));
-    }
-    parse_nexus_duration(s).ok_or_else(|| format!("invalid duration {s:?}, use e.g. 500ms, 5s, 2m"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +233,6 @@ mod tests {
         );
         assert_eq!(parse_nexus_duration("2m"), Some(Duration::from_secs(120)));
         assert_eq!(parse_nexus_duration("soon"), None);
-        assert_eq!(parse_cli_duration("7"), Ok(Duration::from_secs(7)));
     }
 
     #[test]

@@ -1,78 +1,43 @@
-//! Runs a Temporal activity and Nexus worker as a child process that has no network access of its
-//! own. The worker speaks the sdk-rust stdio protocol over its stdin and stdout; this host holds
-//! the server connection, forwards the worker's polls, heartbeats and responses, keeps it to the
-//! tasks it was given, and kills it when a task runs past its timeout.
+//! Runs a Temporal activity and Nexus worker as a child process that has no server access of its
+//! own. The worker speaks the sdk-rust stdio protocol over its stdin and stdout. This proxy holds
+//! the server connection, polls for tasks and dispatches them to the worker's open polls, keeps
+//! the worker to the tasks it was given, and kills it when a task runs past its timeout.
+//!
+//! `SPEC.md` describes the behavior.
 
 mod codec;
+mod config;
+mod dispatch;
+mod launcher;
+mod server;
 mod session;
 mod tasks;
 
-use anyhow::{Context, bail};
 use clap::Parser;
-use session::{Ctx, End};
-use std::{process::ExitCode, time::Duration};
-use temporalio_client::{ClientTlsOptions, Connection, ConnectionOptions, TlsOptions, Url, tonic};
-use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeNamespaceRequest;
-use tokio_util::sync::CancellationToken;
+use config::{Config, Lifecycle};
+use dispatch::Dispatcher;
+use server::{Server, ServerOptions};
+use session::{Ctx, End, ShutdownSignal};
+use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use tasks::TaskKind;
+use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+/// Wait before a pool worker is restarted. Doubles up to the maximum while it keeps failing.
+const MIN_RESTART_DELAY: Duration = Duration::from_millis(500);
+const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Parser, Debug)]
 #[command(
     version,
-    about = "Runs an untrusted Temporal activity/Nexus worker as a child process and proxies its server calls over stdio",
-    after_help = "Example: temporal-secure-activity-proxy --task-queue untrusted -- python worker.py"
+    about = "Runs an untrusted Temporal activity/Nexus worker as a child process and dispatches tasks to it over stdio",
+    after_help = "The server connection comes from the Temporal SDK environment configuration: TEMPORAL_* variables and temporal.toml."
 )]
 struct Args {
-    /// Temporal frontend address, host:port.
-    #[arg(long, env = "TEMPORAL_ADDRESS", default_value = "localhost:7233")]
-    address: String,
-    #[arg(long, env = "TEMPORAL_NAMESPACE", default_value = "default")]
-    namespace: String,
-    #[arg(long, env = "TEMPORAL_TASK_QUEUE")]
-    task_queue: String,
-    /// API key. Turns on TLS.
-    #[arg(long, env = "TEMPORAL_API_KEY", hide_env_values = true)]
-    api_key: Option<String>,
-    /// Connect with TLS.
-    #[arg(long, env = "TEMPORAL_TLS")]
-    tls: bool,
-    #[arg(long, env = "TEMPORAL_TLS_CA_PATH")]
-    tls_ca_path: Option<String>,
-    /// Client certificate for mTLS. Needs --tls-key-path.
-    #[arg(long, env = "TEMPORAL_TLS_CLIENT_CERT_PATH")]
-    tls_cert_path: Option<String>,
-    #[arg(long, env = "TEMPORAL_TLS_CLIENT_KEY_PATH")]
-    tls_key_path: Option<String>,
-    #[arg(long, env = "TEMPORAL_TLS_SERVER_NAME")]
-    tls_server_name: Option<String>,
-    /// Identity on every request the host makes for the worker. Default: <pid>@secure-activity-proxy.
+    /// Config file with the task queue and worker command.
     #[arg(long)]
-    identity: Option<String>,
-    /// Do not hand activity tasks to the worker.
-    #[arg(long)]
-    no_activities: bool,
-    /// Do not hand Nexus tasks to the worker.
-    #[arg(long)]
-    no_nexus: bool,
-    /// Time a task may run past its timeout before the host kills its worker.
-    #[arg(long, default_value = "5s", value_parser = tasks::parse_cli_duration)]
-    timeout_grace: Duration,
-    /// Deadline for a Nexus task whose request carries no Request-Timeout header.
-    #[arg(long, default_value = "60s", value_parser = tasks::parse_cli_duration)]
-    nexus_default_timeout: Duration,
-    /// Time the worker has to send Ready after it starts.
-    #[arg(long, default_value = "30s", value_parser = tasks::parse_cli_duration)]
-    startup_timeout: Duration,
-    /// Time the worker has to finish its tasks and exit after SIGINT or SIGTERM.
-    #[arg(long, default_value = "30s", value_parser = tasks::parse_cli_duration)]
-    shutdown_grace: Duration,
-    /// Longest wait between restarts of a worker that keeps failing.
-    #[arg(long, default_value = "30s", value_parser = tasks::parse_cli_duration)]
-    max_restart_delay: Duration,
-    /// The worker command and its arguments.
-    #[arg(last = true, required = true)]
-    command: Vec<String>,
+    config: PathBuf,
 }
 
 #[tokio::main]
@@ -91,24 +56,21 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
-    if args.no_activities && args.no_nexus {
-        bail!("--no-activities and --no-nexus leave the worker nothing to do");
+    let config = Config::load(&args.config)?;
+    let launcher = launcher::from_config(&config).await?;
+    if config.sandbox.is_none() {
+        warn!("Workers are not sandboxed: the config file has no [sandbox] section");
     }
-    let identity = args
-        .identity
-        .clone()
-        .unwrap_or_else(|| format!("{}@secure-activity-proxy", std::process::id()));
-    let connection = connect(&args, &identity).await?;
+    let (server, mut namespace_info) = Server::connect(ServerOptions {
+        task_queue: config.task_queue.clone(),
+        deployment: config
+            .deployment_name
+            .clone()
+            .zip(config.deployment_version.clone()),
+        timeout_grace: config.timeout_grace,
+    })
+    .await?;
 
-    let mut namespace_info = connection
-        .workflow_service()
-        .describe_namespace(tonic::Request::new(DescribeNamespaceRequest {
-            namespace: args.namespace.clone(),
-            ..Default::default()
-        }))
-        .await
-        .with_context(|| format!("describing namespace {:?}", args.namespace))?
-        .into_inner();
     // The worker drops its open polls when it drains, so it must not wait for them to complete.
     if let Some(caps) = namespace_info
         .namespace_info
@@ -118,95 +80,98 @@ async fn run(args: Args) -> anyhow::Result<()> {
         caps.worker_poll_complete_on_shutdown = false;
     }
 
-    let ctx = Ctx {
-        connection,
-        namespace: args.namespace,
-        task_queue: args.task_queue,
-        identity,
-        namespace_info,
-        activities: !args.no_activities,
-        nexus: !args.no_nexus,
-        command: args.command,
-        startup_timeout: args.startup_timeout,
-        timeout_grace: args.timeout_grace,
-        nexus_default_timeout: args.nexus_default_timeout,
-        shutdown_grace: args.shutdown_grace,
-    };
     info!(
-        namespace = %ctx.namespace,
-        task_queue = %ctx.task_queue,
-        command = ?ctx.command,
+        namespace = %server.namespace,
+        task_queue = %server.task_queue,
+        deployment = config.deployment_name,
+        version = config.deployment_version,
+        command = ?config.command,
+        lifecycle = ?config.lifecycle,
         "Serving worker"
     );
 
-    let shutdown = CancellationToken::new();
-    tokio::spawn(watch_signals(shutdown.clone()));
+    let dispatcher = Dispatcher::start(
+        server.clone(),
+        config.activities,
+        config.nexus,
+        config.max_concurrent_polls,
+    );
+    let ctx = Arc::new(Ctx {
+        launcher,
+        config,
+        server,
+        dispatcher,
+        namespace_info,
+        shutdown: ShutdownSignal::default(),
+    });
+    tokio::spawn(watch_signals(ctx.clone()));
 
-    let min_delay = Duration::from_millis(500);
-    let mut delay = min_delay;
+    let mut runners = JoinSet::new();
+    match ctx.config.lifecycle {
+        Lifecycle::Pool => {
+            for _ in 0..ctx.config.pool_size() {
+                runners.spawn(keep_running(ctx.clone()));
+            }
+        }
+        Lifecycle::PerTask => {
+            for (kind, enabled) in [
+                (TaskKind::Activity, ctx.config.activities),
+                (TaskKind::Nexus, ctx.config.nexus),
+            ] {
+                for _ in 0..if enabled {
+                    ctx.config.max_concurrent_tasks()
+                } else {
+                    0
+                } {
+                    runners.spawn(run_tasks(ctx.clone(), kind));
+                }
+            }
+        }
+    }
+    ctx.shutdown.requested().await;
+    ctx.dispatcher.close().await;
+    runners.join_all().await;
+    Ok(())
+}
+
+/// Takes one task at a time and runs a worker process for it, until shutdown.
+async fn run_tasks(ctx: Arc<Ctx>, kind: TaskKind) {
+    while !ctx.shutdown.is_requested() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        ctx.dispatcher.wait_for_task(kind, 0, &tx);
+        // Only the dispatcher can still send, so this ends when it closes without a task.
+        drop(tx);
+        let Some((_, task)) = rx.recv().await else {
+            return;
+        };
+        session::run_for_task(&ctx, task).await;
+    }
+}
+
+/// Keeps one place in the pool filled: runs one worker process after another until shutdown.
+async fn keep_running(ctx: Arc<Ctx>) {
+    let mut delay = MIN_RESTART_DELAY;
     loop {
         let started = tokio::time::Instant::now();
-        match session::run(&ctx, &shutdown).await {
-            End::ShutDown => return Ok(()),
-            End::Lost(_) if shutdown.is_cancelled() => return Ok(()),
+        match session::run_pooled(&ctx).await {
+            End::ShutDown => return,
+            End::Lost(_) if ctx.shutdown.is_requested() => return,
             End::Lost(_) => {}
         }
         // A worker that ran for a while gets restarted at once; one that keeps dying backs off.
         if started.elapsed() > Duration::from_secs(60) {
-            delay = min_delay;
+            delay = MIN_RESTART_DELAY;
         }
         warn!(?delay, "Restarting the worker");
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = shutdown.cancelled() => return Ok(()),
+            _ = ctx.shutdown.requested() => return,
         }
-        delay = (delay * 2).min(args.max_restart_delay);
+        delay = (delay * 2).min(MAX_RESTART_DELAY);
     }
 }
 
-async fn connect(args: &Args, identity: &str) -> anyhow::Result<Connection> {
-    let read = |p: &String| std::fs::read(p).with_context(|| format!("reading {p}"));
-    let client_tls_options = match (&args.tls_cert_path, &args.tls_key_path) {
-        (Some(cert), Some(key)) => Some(
-            ClientTlsOptions::builder()
-                .client_cert(read(cert)?)
-                .client_private_key(read(key)?)
-                .build(),
-        ),
-        (None, None) => None,
-        _ => bail!("--tls-cert-path and --tls-key-path go together"),
-    };
-    let tls = args.tls
-        || args.tls_ca_path.is_some()
-        || client_tls_options.is_some()
-        || args.tls_server_name.is_some();
-    let tls_options = tls
-        .then(|| -> anyhow::Result<TlsOptions> {
-            Ok(TlsOptions::builder()
-                .maybe_server_root_ca_cert(args.tls_ca_path.as_ref().map(read).transpose()?)
-                .maybe_domain(args.tls_server_name.clone())
-                .maybe_client_tls_options(client_tls_options)
-                .build())
-        })
-        .transpose()?;
-    let scheme = if tls || args.api_key.is_some() {
-        "https"
-    } else {
-        "http"
-    };
-    let url = Url::parse(&format!("{scheme}://{}", args.address))
-        .with_context(|| format!("invalid address {:?}", args.address))?;
-    let options = ConnectionOptions::new(url)
-        .identity(identity.to_string())
-        .maybe_tls_options(tls_options)
-        .maybe_api_key(args.api_key.clone())
-        .build();
-    Connection::connect(options)
-        .await
-        .with_context(|| format!("connecting to {}", args.address))
-}
-
-async fn watch_signals(shutdown: CancellationToken) {
+async fn watch_signals(ctx: Arc<Ctx>) {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (
         signal(SignalKind::terminate()),
@@ -219,8 +184,8 @@ async fn watch_signals(shutdown: CancellationToken) {
         _ = term.recv() => {}
         _ = int.recv() => {}
     }
-    info!("Shutting down: the worker gets the shutdown grace period to finish its tasks");
-    shutdown.cancel();
+    info!("Shutting down: workers get the shutdown grace period to finish their tasks");
+    ctx.shutdown.request();
     // A second signal skips the grace period.
     tokio::select! {
         _ = term.recv() => {}

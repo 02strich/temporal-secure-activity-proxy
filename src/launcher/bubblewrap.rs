@@ -2,8 +2,8 @@
 //! own view of the file system, the processes and the network. Only what is put there exists.
 
 use super::{BoxFuture, Launched, Launcher, Program, child};
-use crate::config::SandboxConfig;
-use std::{ffi::OsString, path::Path};
+use crate::config::LocalSandbox;
+use std::{ffi::OsString, path::Path, time::Duration};
 use tokio::process::Command;
 
 /// The worker's private directory. It exists only inside the sandbox and goes away with it.
@@ -32,11 +32,11 @@ const NETWORK: &[&str] = &["/etc/hosts", "/etc/resolv.conf"];
 
 pub struct BubblewrapLauncher {
     program: Program,
-    sandbox: SandboxConfig,
+    sandbox: LocalSandbox,
 }
 
 impl BubblewrapLauncher {
-    pub fn new(mut program: Program, sandbox: SandboxConfig) -> Self {
+    pub fn new(mut program: Program, sandbox: LocalSandbox) -> Self {
         child::set_home(&mut program.env, PRIVATE_DIR.into());
         Self { program, sandbox }
     }
@@ -89,7 +89,7 @@ impl BubblewrapLauncher {
 }
 
 impl Launcher for BubblewrapLauncher {
-    fn launch(&self) -> BoxFuture<'_, anyhow::Result<Launched>> {
+    fn launch(&self, _limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
         Box::pin(async {
             let mut command = Command::new("bwrap");
             command
@@ -106,15 +106,13 @@ impl Launcher for BubblewrapLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SandboxType;
 
     fn options(network: bool) -> String {
         let program = Program {
             command: vec!["python3".to_string()],
             env: vec![],
         };
-        let sandbox = SandboxConfig {
-            r#type: SandboxType::Bubblewrap,
+        let sandbox = LocalSandbox {
             read: vec!["/opt/worker".into()],
             write: vec!["/opt/worker/cache".into()],
             network,

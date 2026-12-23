@@ -17,7 +17,7 @@ use clap::Parser;
 use config::{Config, Lifecycle};
 use dispatch::Dispatcher;
 use server::{Server, ServerOptions};
-use session::{Ctx, End, ShutdownSignal};
+use session::{Ctx, End, Handover, ShutdownSignal};
 use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use tasks::TaskKind;
 use tokio::{sync::mpsc, task::JoinSet};
@@ -151,12 +151,29 @@ async fn run_tasks(ctx: Arc<Ctx>, kind: TaskKind) {
 /// Keeps one place in the pool filled: runs one worker process after another until shutdown.
 async fn keep_running(ctx: Arc<Ctx>) {
     let mut delay = MIN_RESTART_DELAY;
+    // Workers that finish their tasks after another took their place.
+    let mut replaced = JoinSet::new();
+    let mut predecessor = None;
     loop {
         let started = tokio::time::Instant::now();
-        match session::run_pooled(&ctx).await {
-            End::ShutDown => return,
-            End::Lost(_) if ctx.shutdown.is_requested() => return,
-            End::Lost(_) => {}
+        let handover = Handover::default();
+        let mut worker = JoinSet::new();
+        worker.spawn({
+            let (ctx, handover) = (ctx.clone(), handover.clone());
+            let predecessor = predecessor.clone();
+            async move { session::run_pooled(&ctx, handover, predecessor).await }
+        });
+        let end = tokio::select! {
+            end = worker.join_next() => end,
+            _ = handover.due.cancelled() => {
+                replaced.spawn(async move { worker.join_next().await });
+                predecessor = Some(handover);
+                delay = MIN_RESTART_DELAY;
+                continue;
+            }
+        };
+        if matches!(end, Some(Ok(End::ShutDown))) || ctx.shutdown.is_requested() {
+            break;
         }
         // A worker that ran for a while gets restarted at once; one that keeps dying backs off.
         if started.elapsed() > Duration::from_secs(60) {
@@ -165,10 +182,11 @@ async fn keep_running(ctx: Arc<Ctx>) {
         warn!(?delay, "Restarting the worker");
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = ctx.shutdown.requested() => return,
+            _ = ctx.shutdown.requested() => break,
         }
         delay = (delay * 2).min(MAX_RESTART_DELAY);
     }
+    replaced.join_all().await;
 }
 
 async fn watch_signals(ctx: Arc<Ctx>) {

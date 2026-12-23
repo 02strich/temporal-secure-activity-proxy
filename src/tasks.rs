@@ -135,6 +135,12 @@ impl InFlight {
         }
     }
 
+    /// Time until the task's deadline, which heartbeats do not extend.
+    pub fn time_left(&self) -> Option<Duration> {
+        self.deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
+    }
+
     /// When the task runs out of time, unless a heartbeat extends that.
     pub fn next_deadline(&self) -> Option<Instant> {
         match (self.deadline, self.heartbeat_deadline) {

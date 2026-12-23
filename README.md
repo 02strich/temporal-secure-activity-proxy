@@ -1,7 +1,7 @@
 # temporal-secure-activity-proxy
 
-Runs an untrusted Temporal activity and Nexus worker in child processes with no
-server connection of their own. The proxy polls Temporal for tasks and dispatches
+Runs an untrusted Temporal activity and Nexus worker in child processes, or in a
+sandbox on Modal, with no server connection of their own. The proxy polls Temporal for tasks and dispatches
 them to the worker over the worker's stdin and stdout, using the sdk-rust stdio
 protocol (`arch_docs/stdio_worker.md` in sdk-rust). It keeps the worker to the
 tasks it was given, kills it when a task runs past its timeout, and restarts it.
@@ -82,10 +82,22 @@ Logs go to stderr; `RUST_LOG` sets the level.
 
 ## Sandbox
 
-A `[sandbox]` section at the end of the config file confines the worker. It can
-then read only the operating system's programs and libraries, write only to a
-private directory that is deleted afterwards, and not use the network. List what
-else it needs. For a worker that runs on Homebrew's Python:
+A `[sandbox]` section at the end of the config file confines the worker. `type` is
+required, the proxy does not choose for you:
+
+| `type`           | Workers run                                 | Needs                                            |
+| ---------------- | ------------------------------------------- | ------------------------------------------------ |
+| `"sandbox-exec"` | on this machine, macOS                      | nothing, macOS has it                            |
+| `"bubblewrap"`   | on this machine, Linux                      | `bwrap` and permission to create user namespaces |
+| `"modal"`        | in the cloud, on [Modal](https://modal.com) | a Modal account and an image with the worker     |
+
+Sections 2.4 to 2.7 of the [spec](docs/SPEC.md#24-sandbox) have all settings.
+
+### `sandbox-exec`
+
+The worker can read only the operating system's programs and libraries, write only
+to a private directory that is deleted afterwards, and not use the network. List
+what else it needs. For a worker that runs on Homebrew's Python:
 
 ```toml
 task_queue = "untrusted"
@@ -98,14 +110,52 @@ write = []
 network = false
 ```
 
-`type` is required, the proxy does not choose for you:
+Keep the API key and other credentials in `temporal.toml`: the proxy does not start
+while they are in its environment, because the worker could read them there.
 
-- `"sandbox-exec"` for macOS, which has it already.
-- `"bubblewrap"` for Linux. Needs `bwrap` and permission to create user namespaces.
+### `bubblewrap`
 
-With `sandbox-exec`, keep the API key and other
-credentials in `temporal.toml`: the proxy does not start while they
-are in its environment, because the worker could read them there.
+The worker can read only the operating system's programs and libraries, write only
+to a private directory that is deleted afterwards, and not use the network. List
+what else it needs. For a worker with a Python environment of its own:
+
+```toml
+task_queue = "untrusted"
+command = ["/srv/worker/.venv/bin/python", "-u", "/srv/worker/worker.py"]
+
+[sandbox]
+type = "bubblewrap"
+read = ["/srv/worker"]
+write = []
+network = false
+```
+
+### `modal`
+
+The worker can use only what is in its image, and not the network. Each worker gets a
+sandbox of its own on Modal, and with `lifecycle = "per-task"` so does each task:
+
+```toml
+task_queue = "untrusted"
+command = ["python", "-u", "/srv/worker.py"]
+lifecycle = "per-task"
+
+[sandbox]
+type = "modal"
+app = "my-workers" # created if it does not exist
+image = "docker.io/acme/worker:1" # or "im-..." for one built on Modal
+network = false
+```
+
+Set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` for the proxy. The image needs the
+worker, `sh` and `setsid`. No environment variables are passed unless `pass_env`
+names them.
+
+A sandbox and its worker take 2 to 3 seconds to start. With `"per-task"`, every task waits for that,
+and it counts against the task's timeouts. With `"pool"`, tasks don't wait, but the
+sandboxes run and cost money as long as the proxy does.
+
+`cargo test -- --ignored` runs the tests that need a Modal account.
 
 ## Python worker
 

@@ -2,12 +2,13 @@
 //! applies it to itself and becomes the worker. Everything is denied unless the profile allows it.
 
 use super::{BoxFuture, Launched, Launcher, Program, child};
-use crate::config::SandboxConfig;
+use crate::config::LocalSandbox;
 use anyhow::{Context, bail};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::process::Command;
 
@@ -32,11 +33,11 @@ const NETWORK: &[&str] = &["/private/etc/hosts", "/private/etc/resolv.conf"];
 
 pub struct SandboxExecLauncher {
     program: Program,
-    sandbox: SandboxConfig,
+    sandbox: LocalSandbox,
 }
 
 impl SandboxExecLauncher {
-    pub fn new(program: Program, sandbox: SandboxConfig) -> anyhow::Result<Self> {
+    pub fn new(program: Program, sandbox: LocalSandbox) -> anyhow::Result<Self> {
         // macOS shows the environment a process was started with to all processes of its user, and
         // has no sandbox rule against that.
         if let Some(name) = std::env::vars_os()
@@ -122,7 +123,7 @@ impl SandboxExecLauncher {
 }
 
 impl Launcher for SandboxExecLauncher {
-    fn launch(&self) -> BoxFuture<'_, anyhow::Result<Launched>> {
+    fn launch(&self, _limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
         Box::pin(async {
             let dir = tempfile::Builder::new()
                 .prefix("temporal-worker-")

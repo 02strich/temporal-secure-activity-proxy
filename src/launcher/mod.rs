@@ -4,16 +4,23 @@
 
 mod bubblewrap;
 mod child;
+mod modal;
 mod process;
 mod sandbox_exec;
 
-use crate::config::{Config, SandboxType};
-use anyhow::{Context, ensure};
+use self::modal::ModalLauncher;
+use crate::config::{Config, SandboxConfig};
+use anyhow::{Context, bail, ensure};
 use bubblewrap::BubblewrapLauncher;
 use process::ProcessLauncher;
 use sandbox_exec::SandboxExecLauncher;
-use std::{ffi::OsString, future::Future, io, pin::Pin, process::ExitStatus, sync::Arc};
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::{
+    ffi::OsString, future::Future, io, pin::Pin, process::ExitStatus, sync::Arc, time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::Instant,
+};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -21,7 +28,11 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Launcher: Send + Sync {
     /// Starts one worker. The caller limits how long this may take by dropping the future, which
     /// must not leave anything of the worker behind.
-    fn launch(&self) -> BoxFuture<'_, anyhow::Result<Launched>>;
+    ///
+    /// `limit` is the longest the worker may run, if there is a limit. Normally the caller kills it
+    /// in time. But if the proxy crashes, a worker on another machine goes on, so a launcher for
+    /// such workers must also have that machine end them after `limit`. Others can ignore it.
+    fn launch(&self, limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>>;
 }
 
 /// A worker that was just started.
@@ -35,6 +46,9 @@ pub struct Launched {
     /// sandbox itself.
     pub output: Box<dyn AsyncRead + Send + Unpin>,
     pub worker: Box<dyn RunningWorker>,
+    /// When the worker ends whatever it is doing, because the place it runs in does. The caller
+    /// replaces a worker without a `limit` in time.
+    pub ends_at: Option<Instant>,
 }
 
 /// A worker that may still be running. Dropping it kills the worker.
@@ -61,18 +75,23 @@ pub async fn from_config(config: &Config) -> anyhow::Result<Arc<dyn Launcher>> {
     let worker = Program {
         command: config.command.clone(),
         env: config
-            .pass_env
+            .pass_env()
             .iter()
             .filter_map(|name| Some((name.clone(), std::env::var_os(name)?)))
             .collect(),
     };
+    if let Some(SandboxConfig::Modal(modal)) = &config.sandbox {
+        return Ok(Arc::new(
+            ModalLauncher::connect(worker, modal.clone()).await?,
+        ));
+    }
     if config.sandbox.is_some() {
         // For example, some Linux systems do not let users create namespaces.
         let probe = Program {
             command: vec!["/usr/bin/true".to_string()],
             env: worker.env.clone(),
         };
-        let mut launched = create(config, probe)?.launch().await?;
+        let mut launched = create(config, probe)?.launch(None).await?;
         let status = launched.worker.wait().await?;
         ensure!(
             status.success(),
@@ -82,26 +101,29 @@ pub async fn from_config(config: &Config) -> anyhow::Result<Arc<dyn Launcher>> {
     create(config, worker)
 }
 
+/// A launcher for this machine.
 fn create(config: &Config, program: Program) -> anyhow::Result<Arc<dyn Launcher>> {
-    let Some(sandbox) = &config.sandbox else {
-        return Ok(Arc::new(ProcessLauncher(program)));
+    let local = match &config.sandbox {
+        None => return Ok(Arc::new(ProcessLauncher(program))),
+        Some(SandboxConfig::SandboxExec(local) | SandboxConfig::Bubblewrap(local)) => local.clone(),
+        Some(SandboxConfig::Modal(_)) => bail!("Modal does not run workers on this machine"),
     };
     // Found now rather than by each worker, which would only see that something is missing.
-    for path in sandbox.read.iter().chain(&sandbox.write) {
+    for path in local.read.iter().chain(&local.write) {
         path.metadata()
             .with_context(|| format!("sandbox: cannot use {}", path.display()))?;
     }
-    Ok(match sandbox.r#type {
-        SandboxType::SandboxExec => Arc::new(SandboxExecLauncher::new(program, sandbox.clone())?),
-        SandboxType::Bubblewrap => Arc::new(BubblewrapLauncher::new(program, sandbox.clone())),
+    Ok(match &config.sandbox {
+        Some(SandboxConfig::SandboxExec(_)) => Arc::new(SandboxExecLauncher::new(program, local)?),
+        _ => Arc::new(BubblewrapLauncher::new(program, local)),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SandboxConfig;
-    use std::{path::PathBuf, time::Duration};
+    use crate::config::LocalSandbox;
+    use std::path::PathBuf;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
@@ -110,7 +132,7 @@ mod tests {
     async fn launch(command: &[&str]) -> anyhow::Result<Launched> {
         let command = command.iter().map(|s| s.to_string()).collect();
         let env = vec![("PASSED".to_string(), "a value".into())];
-        ProcessLauncher(Program { command, env }).launch().await
+        ProcessLauncher(Program { command, env }).launch(None).await
     }
 
     async fn soon<T>(what: impl Future<Output = T>) -> T {
@@ -179,23 +201,17 @@ mod tests {
             command: ["/bin/bash", "-c", script].map(String::from).to_vec(),
             env: vec![],
         };
-        let sandbox = SandboxConfig {
-            r#type: if cfg!(target_os = "macos") {
-                SandboxType::SandboxExec
-            } else {
-                SandboxType::Bubblewrap
-            },
+        let sandbox = LocalSandbox {
             read,
             write,
             network,
         };
-        let launcher: Box<dyn Launcher> = match sandbox.r#type {
-            SandboxType::SandboxExec => {
-                Box::new(SandboxExecLauncher::new(program, sandbox).unwrap())
-            }
-            SandboxType::Bubblewrap => Box::new(BubblewrapLauncher::new(program, sandbox)),
+        let launcher: Box<dyn Launcher> = if cfg!(target_os = "macos") {
+            Box::new(SandboxExecLauncher::new(program, sandbox).unwrap())
+        } else {
+            Box::new(BubblewrapLauncher::new(program, sandbox))
         };
-        let mut launched = launcher.launch().await.unwrap();
+        let mut launched = launcher.launch(None).await.unwrap();
         let mut output = String::new();
         soon(launched.output.read_to_string(&mut output))
             .await

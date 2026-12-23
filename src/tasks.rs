@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn activity_deadline_is_the_smaller_timeout_plus_grace() {
-        use prost_types::{Duration as PDuration, Timestamp};
+        use prost_wkt_types::{Duration as PDuration, Timestamp};
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let task = PollActivityTaskQueueResponse {
             task_token: b"t".to_vec(),

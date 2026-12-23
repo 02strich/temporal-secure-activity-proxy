@@ -345,7 +345,7 @@ mod tests {
     fn task(token: &str, start_to_close_secs: i64) -> Task {
         let response = PollActivityTaskQueueResponse {
             task_token: token.as_bytes().to_vec(),
-            start_to_close_timeout: Some(prost_types::Duration {
+            start_to_close_timeout: Some(prost_wkt_types::Duration {
                 seconds: start_to_close_secs,
                 nanos: 0,
             }),

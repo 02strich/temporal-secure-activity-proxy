@@ -1,10 +1,10 @@
 # Proxy behavior
 
 `temporal-secure-activity-proxy` runs an untrusted Temporal worker in child
-processes, on its own machine or on Modal, and is the only party that talks to the Temporal server. The worker
-serves activity and Nexus tasks. Each process is connected to the proxy through
-its stdin and stdout and speaks the sdk-rust stdio protocol, version 1
-(`arch_docs/stdio_worker.md` in sdk-rust).
+processes, on its own machine or in a sandbox on another, and is the only party that
+talks to the Temporal server. The worker serves activity and Nexus tasks. Each
+process is connected to the proxy through its stdin and stdout and speaks the
+sdk-rust stdio protocol, version 1 (`arch_docs/stdio_worker.md` in sdk-rust).
 
 In this document, a _server poll_ is a long poll the proxy has open at the
 Temporal server. A _worker poll_ is a poll call the worker has open at the
@@ -70,7 +70,7 @@ The proxy's identity on every request to the server is
 2. The worker's environment holds only the variables named in `pass_env`, with the
    values the proxy was started with. A variable the proxy does not have is left
    out. The default is `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` and `TZ`.
-   With the `"modal"` sandbox (2.7) the default is none.
+   With the `"modal"` (2.7) and `"openshell"` (2.8) sandboxes the default is none.
    Patterns are not supported. Naming a `TEMPORAL_*` variable is an error, because
    these give access to the server.
 3. The proxy sends `Hello` with the namespace, task queue, identity and
@@ -114,6 +114,7 @@ lifecycles. Its `type` names one of these, and the other settings depend on it:
 | `"sandbox-exec"` | on the proxy's machine, macOS | 2.5     |
 | `"bubblewrap"`   | on the proxy's machine, Linux | 2.6     |
 | `"modal"`        | in the cloud, on Modal        | 2.7     |
+| `"openshell"`    | where an OpenShell gateway is | 2.8     |
 
 1. The proxy uses the type the config file names and without the section it runs
    workers unconfined, on every system.
@@ -218,6 +219,61 @@ Every worker gets one of its own.
 9. The proxy connects to `api.modal.com` and `*.w.modal.host` directly. It does not
    use an HTTP proxy.
 
+### 2.8 `type = "openshell"`
+
+Uses a sandbox of an [OpenShell](https://github.com/ai-openshell/openshell) gateway,
+which has to be running. The gateway decides whether that is a container, a pod on
+Kubernetes or a virtual machine. Every worker gets one of its own.
+
+| Setting      | Default     | Meaning                                                                                                                                                                                                     |
+| ------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`       | required    | `"openshell"`.                                                                                                                                                                                              |
+| `gateway`    | required    | URL of the gateway, such as `"https://localhost:17670"`.                                                                                                                                                    |
+| `tls_dir`    | none        | Directory with `ca.crt`, which the gateway's certificate must come from, and optionally `tls.crt` and `tls.key` to sign in with. Without it the gateway's certificate must be one that the system trusts. |
+| `workspace`  | `"default"` | Workspace on the gateway that the sandboxes belong to.                                                                                                                                                      |
+| `image`      | required    | An image the gateway can get, such as `"docker.io/acme/worker:1"`.                                                                                                                                          |
+| `cpu`        | `1.0`       | Most cores for each worker.                                                                                                                                                                                 |
+| `memory_mib` | `1024`      | Most memory for each worker.                                                                                                                                                                                |
+| `lifetime`   | `"1h"`      | How long a sandbox lasts, see 6. Only with `lifecycle = "pool"`.                                                                                                                                            |
+| `network`    | `[]`        | The only destinations the workers can connect to, as `"host:port"`.                                                                                                                                         |
+
+1. The proxy signs in with the certificate in `tls_dir`, with the token in
+   `OPENSHELL_TOKEN`, or both. It does not renew the token, and refuses to send it to
+   an `http://` gateway. Naming an `OPENSHELL_*` variable in `pass_env` is an error.
+2. The image holds the worker program and everything it needs, plus `sh` and
+   `sleep`. It should name a user other than root, because the gateway may refuse
+   it otherwise. `command` is run in the image. Nothing is copied from the proxy's
+   machine.
+3. The proxy creates a sandbox for each worker and starts the worker in it. Workers
+   cannot see each other's files and processes. With `lifecycle = "per-task"` that
+   goes for tasks as well. A worker can read the whole image, and write only to its
+   working directory and `/tmp`. The proxy always sends these rules, so the image
+   cannot bring others. The gateway's operator can.
+4. A sandbox and its worker take 2 to 3 seconds to start with Docker, and longer if
+   many start at once. With `"per-task"` this is part of every task and counts
+   against its timeouts, the heartbeat timeout included.
+5. The proxy deletes the sandbox when its worker has exited or has to be killed
+   (2.1, 2.3, 5, 7). Everything in it ends with it.
+6. `"pool"`: the proxy replaces a worker before its sandbox reaches its `lifetime`.
+   It starts the new worker first, `startup_timeout`, `shutdown_grace` and 10s ahead.
+   Once the new worker is ready, the old one gets no more tasks and has
+   `shutdown_grace` to finish those it has. Then it is killed, and unfinished tasks
+   are lost (6). `lifetime` must be at least 120s longer than `startup_timeout` and
+   `shutdown_grace` together.
+7. If the proxy crashes, OpenShell ends the workers, and the sandboxes end at their
+   time limit. For `"per-task"` that is 10s after the task's deadline and
+   `shutdown_grace` have passed. For `"pool"` it is the `lifetime`. The next proxy
+   to start on the workspace deletes the sandboxes that have ended. They have the
+   label `managed-by=temporal-secure-activity-proxy`. It leaves those of other
+   running proxies alone.
+8. The proxy starts a sandbox and runs a command in it at startup. If that does not
+   work, it exits with an error. The first start with an image takes longer, because
+   the gateway fetches the image.
+9. The proxy connects to the gateway directly. It does not use an HTTP proxy.
+10. OpenShell ends a worker that leaves more than 4 MiB of its input unread, with exit
+    code 74.
+11. The gateway keeps the values of the variables in `pass_env` with the sandbox.
+
 ## 3. Polling and dispatch
 
 The proxy polls the server itself and hands each task to someone who waits for
@@ -304,8 +360,9 @@ A second signal makes the proxy exit at once with status 130.
   network and read any file the proxy's user can, including `temporal.toml` and
   TLS keys, and it can look up the proxy's environment.
 - **Resources:** there is no limit on how many worker polls and so tasks a pool
-  worker can hold, and except on Modal none on CPU, memory and disk space.
-- **Network:** it is all or nothing. A worker with network access can also connect
+  worker can hold, and except on Modal and OpenShell none on CPU and memory. Disk
+  space on OpenShell is not limited by the proxy either.
+- **Network:** except on OpenShell it is all or nothing. A worker with network access can also connect
   to services on the same machine and to the Temporal server. On Linux that
   includes abstract Unix sockets, which have a name but no path.
 - **macOS:** the sandbox is for development. Apple has deprecated `sandbox-exec`.
@@ -317,7 +374,13 @@ A second signal makes the proxy exit at once with status 130.
 - **Orphans:** if the proxy crashes, gets SIGKILL or a second signal, it does not
   kill its workers, except in the Linux sandbox. Their stdin closes, which makes a
   well-behaved worker exit. On Modal it stays open, and they run, and cost money,
-  until their time limit (2.7).
+  until their time limit (2.7). On OpenShell the workers end, and their sandboxes
+  stay until their time limit (2.8).
 - **Modal client:** Modal has no official client for Rust. The proxy uses
   `terse-modal`, a port of Modal's Go client that also presents itself to Modal as
   that client.
+- **OpenShell time limit:** the limit is a process in the sandbox that runs as the
+  worker's user, so a hostile worker can stop it early and end its own sandbox. After a
+  crash of the proxy, what it left behind might also outlast the limit.
+- **OpenShell versions:** the proxy has its own copy of the part of OpenShell's API it
+  uses, from v0.1.14. It is tested with the Docker driver only.

@@ -5,13 +5,16 @@
 mod bubblewrap;
 mod child;
 mod modal;
+mod openshell;
 mod process;
+mod remote;
 mod sandbox_exec;
 
 use self::modal::ModalLauncher;
 use crate::config::{Config, SandboxConfig};
 use anyhow::{Context, bail, ensure};
 use bubblewrap::BubblewrapLauncher;
+use openshell::OpenShellLauncher;
 use process::ProcessLauncher;
 use sandbox_exec::SandboxExecLauncher;
 use std::{
@@ -80,10 +83,17 @@ pub async fn from_config(config: &Config) -> anyhow::Result<Arc<dyn Launcher>> {
             .filter_map(|name| Some((name.clone(), std::env::var_os(name)?)))
             .collect(),
     };
-    if let Some(SandboxConfig::Modal(modal)) = &config.sandbox {
-        return Ok(Arc::new(
-            ModalLauncher::connect(worker, modal.clone()).await?,
-        ));
+    // These try themselves out when they connect.
+    match &config.sandbox {
+        Some(SandboxConfig::Modal(modal)) => {
+            let launcher = ModalLauncher::connect(worker, modal.clone()).await?;
+            return Ok(Arc::new(launcher));
+        }
+        Some(SandboxConfig::Openshell(openshell)) => {
+            let launcher = OpenShellLauncher::connect(worker, openshell.clone()).await?;
+            return Ok(Arc::new(launcher));
+        }
+        _ => {}
     }
     if config.sandbox.is_some() {
         // For example, some Linux systems do not let users create namespaces.
@@ -106,7 +116,9 @@ fn create(config: &Config, program: Program) -> anyhow::Result<Arc<dyn Launcher>
     let local = match &config.sandbox {
         None => return Ok(Arc::new(ProcessLauncher(program))),
         Some(SandboxConfig::SandboxExec(local) | SandboxConfig::Bubblewrap(local)) => local.clone(),
-        Some(SandboxConfig::Modal(_)) => bail!("Modal does not run workers on this machine"),
+        Some(SandboxConfig::Modal(_) | SandboxConfig::Openshell(_)) => {
+            bail!("this sandbox does not run workers on this machine")
+        }
     };
     // Found now rather than by each worker, which would only see that something is missing.
     for path in local.read.iter().chain(&local.write) {

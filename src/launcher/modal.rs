@@ -2,23 +2,21 @@
 //! virtual machine of its own, which Modal calls a sandbox. It is ended with the worker, and by
 //! Modal itself after a time limit, which covers a proxy that is gone.
 
-use super::{BoxFuture, Launched, Launcher, Program, RunningWorker};
+use super::{
+    BoxFuture, Launched, Launcher, Program,
+    remote::{self, PROBE_LIMIT, STEP_TIMEOUT},
+};
 use crate::config::ModalConfig;
 use anyhow::{Context, bail};
 use modal::{
     App, AppLookupParams, Client, ContainerProcess, ExecParams, Image, OutputStream, Sandbox,
     SandboxCreateParams, SandboxRuntime, Stdin,
 };
-use std::{
-    collections::HashMap, io, os::unix::process::ExitStatusExt, process::ExitStatus, sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex},
-    sync::watch,
     time::{Instant, sleep, timeout},
 };
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 /// Runs the worker in a session, and so a process group, of its own. When the worker is gone,
@@ -36,11 +34,6 @@ kill -s KILL -- "-$!" 2>/dev/null
 exit $code
 "#;
 
-/// Time for each of the steps that start and end a sandbox.
-const STEP_TIMEOUT: Duration = Duration::from_secs(60);
-const PROBE_LIMIT: Duration = Duration::from_secs(120);
-/// Modal ends a sandbox this much later than the proxy should have.
-const LIMIT_MARGIN: Duration = Duration::from_secs(10);
 /// How long the output may stay open after the input failed. It ends too if the worker exited.
 const INPUT_FAILED_TIMEOUT: Duration = Duration::from_secs(5);
 /// Input is sent to Modal in messages of at most this size.
@@ -64,14 +57,7 @@ impl ModalLauncher {
     /// Signs in to Modal and runs a command in a sandbox, to find out now whether everything is in
     /// place.
     pub async fn connect(program: Program, config: ModalConfig) -> anyhow::Result<Self> {
-        let env = program
-            .env
-            .into_iter()
-            .map(|(name, value)| match value.into_string() {
-                Ok(value) => Ok((name, value)),
-                Err(_) => bail!("pass_env: the value of {name} is not valid UTF-8"),
-            })
-            .collect::<anyhow::Result<_>>()?;
+        let env = remote::env(&program)?;
         let client = Client::from_env().context("Modal")?;
         let app = client
             .app_from_name(
@@ -128,13 +114,8 @@ impl Account {
         command: Vec<String>,
         limit: Option<Duration>,
     ) -> anyhow::Result<Launched> {
-        let lifetime = match limit {
-            // In whole seconds, as Modal wants it.
-            Some(limit) => {
-                Duration::from_secs((limit + LIMIT_MARGIN).as_secs()).min(ModalConfig::MAX_LIFETIME)
-            }
-            None => self.config.lifetime(),
-        };
+        let lifetime =
+            remote::lifetime(limit, self.config.lifetime()).min(ModalConfig::MAX_LIFETIME);
         let ends_at = Instant::now() + lifetime;
         let sandbox = self.create_sandbox(lifetime).await?;
         let process = match self.exec(&sandbox, command).await {
@@ -147,31 +128,13 @@ impl Account {
         let id = sandbox.id().to_string();
         let (input, worker_input) = duplex(CHUNK);
         let (worker_output, output) = duplex(CHUNK);
-        let (ended_tx, ended) = watch::channel(None);
-        let kill = CancellationToken::new();
-        let worker = ModalWorker {
-            ended,
-            kill: kill.clone(),
+        let serve = async {
+            serve(process, worker_input, worker_output)
+                .await
+                .map_err(|e| format!("lost the connection to the Modal sandbox: {e}"))
         };
-        tokio::spawn(async move {
-            let status = tokio::select! {
-                served = serve(process, worker_input, worker_output) => match served {
-                    Ok(code) => Ok(exit_status(code)),
-                    Err(e) => Err(format!("lost the connection to the Modal sandbox: {e}")),
-                },
-                _ = kill.cancelled() => Ok(exit_status(128 + 9)),
-            };
-            // Before the end is known, because the proxy may exit right after that.
-            end(&sandbox).await;
-            ended_tx.send_replace(Some(status));
-        });
-        Ok(Launched {
-            id,
-            input: Box::new(input),
-            output: Box::new(output),
-            worker: Box::new(worker),
-            ends_at: Some(ends_at),
-        })
+        let end = async move { end(&sandbox).await };
+        Ok(remote::look_after(id, ends_at, (input, output), serve, end))
     }
 
     async fn create_sandbox(&self, lifetime: Duration) -> anyhow::Result<Sandbox> {
@@ -232,36 +195,6 @@ async fn end(sandbox: &Sandbox) {
     );
 }
 
-struct ModalWorker {
-    ended: watch::Receiver<Option<Result<ExitStatus, String>>>,
-    kill: CancellationToken,
-}
-
-impl RunningWorker for ModalWorker {
-    fn wait(&mut self) -> BoxFuture<'_, io::Result<ExitStatus>> {
-        Box::pin(async {
-            match self.ended.wait_for(Option::is_some).await.as_deref() {
-                Ok(Some(Ok(status))) => Ok(*status),
-                Ok(Some(Err(e))) => Err(io::Error::other(e.clone())),
-                _ => Err(io::Error::other("nobody looks after the worker any more")),
-            }
-        })
-    }
-
-    fn kill(&mut self) -> BoxFuture<'_, io::Result<()>> {
-        Box::pin(async {
-            self.kill.cancel();
-            self.wait().await.map(|_| ())
-        })
-    }
-}
-
-impl Drop for ModalWorker {
-    fn drop(&mut self) {
-        self.kill.cancel();
-    }
-}
-
 /// Carries a worker's streams until its output ends, then returns its exit code.
 async fn serve(
     mut process: ContainerProcess,
@@ -310,12 +243,6 @@ async fn copy(from: &mut OutputStream, mut to: impl AsyncWrite + Unpin) -> modal
         let _ = to.flush().await;
     }
     Ok(())
-}
-
-/// The status of a local process that exited with this code. A code of 128 and more is how Modal
-/// reports a signal.
-fn exit_status(code: i32) -> ExitStatus {
-    ExitStatus::from_raw((code & 0xff) << 8)
 }
 
 /// These need an account on Modal and are run with `cargo test -- --ignored`.
@@ -441,6 +368,6 @@ mod tests {
         let mut launched = launcher.launch(Some(limit)).await.unwrap();
         let end = timeout(MINUTE, launched.worker.wait()).await.unwrap();
         assert!(!end.is_ok_and(|status| status.success()));
-        assert!(started.elapsed() >= limit + LIMIT_MARGIN - Duration::from_secs(1));
+        assert!(started.elapsed() >= limit + Duration::from_secs(9));
     }
 }

@@ -17,16 +17,23 @@ terse-modal = "=0.1.0"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 prost = "0.14"
+prost-types = "0.14"
 rustix = { version = "1.1", features = ["process"] }
 serde = { version = "1.0", features = ["derive"] }
 tempfile = "3.27"
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "signal", "time", "sync"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 toml = "1.1"
+tonic = { version = "0.14", features = ["tls-aws-lc", "tls-native-roots"] }
+tonic-prost = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 # The well-known types the generated Temporal protos use.
-prost-types = { version = "0.7", package = "prost-wkt-types" }
+prost-wkt-types = "0.7"
+
+[build-dependencies]
+tonic-prost-build = "0.14"

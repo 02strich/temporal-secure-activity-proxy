@@ -11,6 +11,8 @@ use std::{
 
 /// Workers of a pool are replaced before the end of a sandbox, which should not be all the time.
 const MIN_POOL_TIME: Duration = Duration::from_secs(120);
+/// How long a sandbox on another machine lasts if the config does not say.
+const DEFAULT_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// How long a worker process lives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -32,6 +34,8 @@ pub enum SandboxConfig {
     Bubblewrap(LocalSandbox),
     /// A virtual machine on modal.com.
     Modal(ModalConfig),
+    /// Wherever an OpenShell gateway runs its sandboxes.
+    Openshell(OpenShellConfig),
 }
 
 /// What a worker on this machine may use besides the programs and libraries of the operating
@@ -82,10 +86,10 @@ pub struct ModalConfig {
     /// Where to run. Without it Modal picks a region.
     pub region: Option<String>,
     /// Physical cores for each worker.
-    #[serde(default = "default_modal_cpu")]
+    #[serde(default = "one_core")]
     pub cpu: f64,
     /// Memory for each worker.
-    #[serde(default = "default_modal_memory_mib")]
+    #[serde(default = "one_gib")]
     pub memory_mib: u32,
     /// How long the sandbox of a worker in a pool lasts. The worker is replaced before that. Only
     /// for [Lifecycle::Pool].
@@ -100,33 +104,17 @@ impl ModalConfig {
     pub const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
     pub fn lifetime(&self) -> Duration {
-        self.lifetime.unwrap_or(Duration::from_secs(60 * 60))
+        self.lifetime.unwrap_or(DEFAULT_LIFETIME)
     }
 
     fn check(&self, config: &Config) -> anyhow::Result<()> {
+        check_lifetime(self.lifetime, config)?;
         ensure!(
-            config.lifecycle == Lifecycle::Pool || self.lifetime.is_none(),
-            "sandbox: lifetime only applies to lifecycle = \"pool\""
+            self.lifetime() <= Self::MAX_LIFETIME,
+            "sandbox: lifetime must be at most 24h"
         );
-        ensure!(
-            config.lifecycle == Lifecycle::PerTask
-                || self.lifetime() >= config.replace_time() + MIN_POOL_TIME,
-            "sandbox: lifetime must be at least {MIN_POOL_TIME:?} longer than startup_timeout and shutdown_grace together"
-        );
-        ensure!(
-            self.lifetime() <= Self::MAX_LIFETIME && self.lifetime().subsec_nanos() == 0,
-            "sandbox: lifetime must be in whole seconds and at most 24h"
-        );
-        for (name, value) in [("image", &self.image), ("app", &self.app)] {
-            ensure!(
-                !value.trim().is_empty(),
-                "sandbox: {name} must not be empty"
-            );
-        }
-        ensure!(
-            self.cpu.is_finite() && self.cpu > 0.0 && self.memory_mib > 0,
-            "sandbox: cpu and memory_mib must be more than 0"
-        );
+        check_not_empty(&[("image", &self.image), ("app", &self.app)])?;
+        check_resources(self.cpu, self.memory_mib)?;
         if let Some(name) = config.pass_env().iter().find(|n| n.starts_with("MODAL_")) {
             bail!(
                 "pass_env: {name} is not allowed, because MODAL_ variables give access to the Modal account"
@@ -134,6 +122,126 @@ impl ModalConfig {
         }
         Ok(())
     }
+}
+
+/// The sandboxes of an OpenShell gateway, one for each worker.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenShellConfig {
+    /// URL of the gateway.
+    pub gateway: String,
+    /// Directory with the certificates for the gateway, as the `openshell` command keeps them:
+    /// `ca.crt`, which the gateway's certificate must come from, and optionally `tls.crt` and
+    /// `tls.key`, which the proxy signs in with.
+    pub tls_dir: Option<PathBuf>,
+    /// The workspace on the gateway that the sandboxes belong to.
+    #[serde(default = "default_workspace")]
+    pub workspace: String,
+    /// An image that the gateway can get.
+    pub image: String,
+    /// Cores for each worker.
+    #[serde(default = "one_core")]
+    pub cpu: f64,
+    /// Memory for each worker.
+    #[serde(default = "one_gib")]
+    pub memory_mib: u32,
+    /// How long the sandbox of a worker without a limit of its own lasts. The worker is replaced
+    /// before that. Not for [Lifecycle::PerTask].
+    #[serde(default, deserialize_with = "some_duration")]
+    pub lifetime: Option<Duration>,
+    /// The only destinations the workers can connect to.
+    #[serde(default)]
+    pub network: Vec<Destination>,
+}
+
+impl OpenShellConfig {
+    pub fn lifetime(&self) -> Duration {
+        self.lifetime.unwrap_or(DEFAULT_LIFETIME)
+    }
+
+    fn check(&self, config: &Config) -> anyhow::Result<()> {
+        check_lifetime(self.lifetime, config)?;
+        check_not_empty(&[("image", &self.image), ("workspace", &self.workspace)])?;
+        check_resources(self.cpu, self.memory_mib)?;
+        ensure!(
+            self.gateway.starts_with("https://")
+                || self.gateway.starts_with("http://") && self.tls_dir.is_none(),
+            "sandbox: gateway must be a URL that starts with https://, or with http:// if there is no tls_dir"
+        );
+        if let Some(name) = config
+            .pass_env()
+            .iter()
+            .find(|n| n.starts_with("OPENSHELL_"))
+        {
+            bail!(
+                "pass_env: {name} is not allowed, because OPENSHELL_ variables give access to the gateway"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A host and port, written `host:port`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    /// A name, which can have wildcards, or an IP address.
+    pub host: String,
+    pub port: u16,
+}
+
+impl<'de> Deserialize<'de> for Destination {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.rsplit_once(':')
+            .filter(|(host, _)| !host.is_empty() && !host.contains(['/', ' ']))
+            .and_then(|(host, port)| {
+                Some(Self {
+                    host: host.to_string(),
+                    port: port.parse().ok().filter(|port| *port != 0)?,
+                })
+            })
+            .ok_or_else(|| {
+                D::Error::custom(format!(
+                    "invalid destination {s:?}, use e.g. \"api.example.com:443\""
+                ))
+            })
+    }
+}
+
+/// Checks the time after which the workers of a sandbox on another machine are replaced.
+fn check_lifetime(lifetime: Option<Duration>, config: &Config) -> anyhow::Result<()> {
+    ensure!(
+        config.lifecycle != Lifecycle::PerTask || lifetime.is_none(),
+        "sandbox: lifetime does not apply to lifecycle = \"per-task\""
+    );
+    let lifetime = lifetime.unwrap_or(DEFAULT_LIFETIME);
+    ensure!(
+        config.lifecycle == Lifecycle::PerTask || lifetime >= config.replace_time() + MIN_POOL_TIME,
+        "sandbox: lifetime must be at least {MIN_POOL_TIME:?} longer than startup_timeout and shutdown_grace together"
+    );
+    ensure!(
+        lifetime.subsec_nanos() == 0,
+        "sandbox: lifetime must be in whole seconds"
+    );
+    Ok(())
+}
+
+fn check_not_empty(settings: &[(&str, &String)]) -> anyhow::Result<()> {
+    for (name, value) in settings {
+        ensure!(
+            !value.trim().is_empty(),
+            "sandbox: {name} must not be empty"
+        );
+    }
+    Ok(())
+}
+
+fn check_resources(cpu: f64, memory_mib: u32) -> anyhow::Result<()> {
+    ensure!(
+        cpu.is_finite() && cpu > 0.0 && memory_mib > 0,
+        "sandbox: cpu and memory_mib must be more than 0"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,8 +292,8 @@ impl Config {
     pub fn pass_env(&self) -> Vec<String> {
         match (&self.pass_env, &self.sandbox) {
             (Some(names), _) => names.clone(),
-            // This machine's paths mean nothing in Modal's.
-            (None, Some(SandboxConfig::Modal(_))) => vec![],
+            // This machine's paths mean nothing on another.
+            (None, Some(SandboxConfig::Modal(_) | SandboxConfig::Openshell(_))) => vec![],
             // What common programs need to be found and to run, and nothing likely to be a secret.
             (None, _) => ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"]
                 .map(String::from)
@@ -249,6 +357,7 @@ impl Config {
                 local.check(&config)?
             }
             Some(SandboxConfig::Modal(modal)) => modal.check(&config)?,
+            Some(SandboxConfig::Openshell(openshell)) => openshell.check(&config)?,
         }
         ensure!(
             config.activities || config.nexus,
@@ -287,12 +396,16 @@ fn default_max_concurrent_polls() -> usize {
     5
 }
 
-fn default_modal_cpu() -> f64 {
+fn one_core() -> f64 {
     1.0
 }
 
-fn default_modal_memory_mib() -> u32 {
+fn one_gib() -> u32 {
     1024
+}
+
+fn default_workspace() -> String {
+    "default".to_string()
 }
 
 fn five_seconds() -> Duration {
@@ -396,13 +509,79 @@ mod tests {
             (
                 &format!("{REQUIRED_MODAL}\nlifetime = \"1h\""),
                 PER_TASK,
-                "pool",
+                "per-task",
             ),
             (&format!("{REQUIRED_MODAL}\ncpu = 0"), PER_TASK, "cpu"),
             (
                 REQUIRED_MODAL,
                 &format!("{PER_TASK}\npass_env = [\"MODAL_TOKEN_SECRET\"]"),
                 "MODAL_TOKEN_SECRET",
+            ),
+        ] {
+            let err = format!("{:#}", parse(sandbox, rest).unwrap_err());
+            assert!(err.contains(want), "{err:?} does not mention {want:?}");
+        }
+    }
+
+    #[test]
+    fn openshell_sandbox_has_settings_of_its_own() {
+        let parse = |sandbox: &str, rest: &str| {
+            Config::parse(&format!(
+                "{REQUIRED}\n{rest}\n[sandbox]\ntype = \"openshell\"\n{sandbox}"
+            ))
+        };
+        const GATEWAY: &str = "gateway = \"https://localhost:17670\"";
+        const IMAGE: &str = "image = \"acme/worker:1\"";
+        const PER_TASK: &str = "lifecycle = \"per-task\"";
+        let network = "network = [\"api.example.com:443\", \"[2001:db8::1]:80\"]";
+        let config = parse(&format!("{GATEWAY}\n{IMAGE}\n{network}"), "").unwrap();
+        assert!(config.pass_env().is_empty());
+        let Some(SandboxConfig::Openshell(openshell)) = config.sandbox else {
+            panic!("not OpenShell");
+        };
+        assert_eq!(openshell.workspace, "default");
+        let destinations: Vec<_> = openshell
+            .network
+            .iter()
+            .map(|d| (d.host.as_str(), d.port))
+            .collect();
+        assert_eq!(
+            destinations,
+            [("api.example.com", 443), ("[2001:db8::1]", 80)]
+        );
+        parse(&format!("{GATEWAY}\n{IMAGE}"), PER_TASK).unwrap();
+        for (sandbox, rest, want) in [
+            (IMAGE, "", "gateway"),
+            (GATEWAY, "", "image"),
+            (
+                &format!("gateway = \"localhost:17670\"\n{IMAGE}"),
+                "",
+                "https://",
+            ),
+            (
+                &format!("gateway = \"http://localhost:1\"\ntls_dir = \"/tls\"\n{IMAGE}"),
+                "",
+                "tls_dir",
+            ),
+            (
+                &format!("{GATEWAY}\n{IMAGE}\nnetwork = true"),
+                "",
+                "sequence",
+            ),
+            (
+                &format!("{GATEWAY}\n{IMAGE}\nnetwork = [\"api.example.com\"]"),
+                "",
+                "api.example.com",
+            ),
+            (
+                &format!("{GATEWAY}\n{IMAGE}\nlifetime = \"1h\""),
+                PER_TASK,
+                "per-task",
+            ),
+            (
+                &format!("{GATEWAY}\n{IMAGE}"),
+                "pass_env = [\"OPENSHELL_TOKEN\"]",
+                "OPENSHELL_TOKEN",
             ),
         ] {
             let err = format!("{:#}", parse(sandbox, rest).unwrap_err());

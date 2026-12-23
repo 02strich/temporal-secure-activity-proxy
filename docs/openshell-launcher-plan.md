@@ -116,7 +116,7 @@ memory = "1Gi"
    that outlive the worker, memory limit.
 4. New cases: proxy killed outright, gateway restarted, gateway unreachable, image
    missing, large payloads.
-5. `docs/SPEC.md` sections 2.4 and 8, `README.md`, `examples/proxy.toml`.
+5. `docs/SPEC.md` sections 2.5 and 8, `README.md`, `examples/proxy.toml`.
 
 ## Step 5: per-task mode
 

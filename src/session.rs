@@ -9,6 +9,7 @@ use crate::{
     tasks::{InFlight, InFlightMap, TaskKind},
 };
 use std::{
+    collections::VecDeque,
     sync::{Arc, OnceLock},
     time::{Duration, Instant as StdInstant},
 };
@@ -37,6 +38,10 @@ const RETIRE_MARGIN: Duration = Duration::from_secs(10);
 /// an open worker poll, the proxy would have to give back what its server polls return.
 const HANDOVER_TIME: Duration = Duration::from_secs(1);
 
+/// A worker gets no more tasks from this long before one it has times out. The time is for the
+/// server to count from a bit earlier than the proxy.
+const HOLD_MARGIN: Duration = Duration::from_millis(500);
+
 /// How a pool worker that cannot run for much longer is replaced without a gap.
 #[derive(Clone, Default)]
 pub struct Handover {
@@ -44,6 +49,19 @@ pub struct Handover {
     pub due: CancellationToken,
     /// Set when the next worker is ready.
     successor_ready: CancellationToken,
+}
+
+/// Tasks for a worker that serves one workflow ID.
+pub struct MoreTasks {
+    /// Ends when no more tasks will come. The worker then finishes those it has and exits.
+    pub tasks: mpsc::UnboundedReceiver<Task>,
+    /// How many tasks the worker took so far, the one it was started for included.
+    pub taken: u64,
+    /// Is told `taken` whenever the worker has finished all of them.
+    pub idle: Box<dyn Fn(u64) + Send>,
+    /// Set when the worker has to make room for another. Only while it has no task.
+    pub evicted: CancellationToken,
+    pub ended: bool,
 }
 
 /// Everything a session needs that outlives one worker process.
@@ -98,7 +116,7 @@ pub async fn run_pooled(ctx: &Ctx, handover: Handover, predecessor: Option<Hando
         // It has no task yet, so there is no reason to wait for it.
         grace: Duration::ZERO,
     };
-    match start(ctx, &limit, None).await {
+    match start(ctx, &limit, None, None).await {
         Ok((mut session, id)) => {
             session.handover = handover;
             session.predecessor = predecessor;
@@ -116,6 +134,18 @@ pub async fn run_pooled(ctx: &Ctx, handover: Handover, predecessor: Option<Hando
 
 /// Runs a worker for one task and returns once the process is gone.
 pub async fn run_for_task(ctx: &Ctx, task: Task) {
+    run_assigned(ctx, task, None, None).await;
+}
+
+/// Runs a worker for `task` and, if there is a `queue`, those that come through it. Returns once
+/// the process is gone. Tasks that are left in the queue then were not touched. The worker is
+/// started once `room` is set.
+pub async fn run_assigned(
+    ctx: &Ctx,
+    task: Task,
+    queue: Option<&mut MoreTasks>,
+    room: Option<CancellationToken>,
+) {
     let token = task.response.token().to_vec();
     let ready_by = Instant::now() + ctx.config.startup_timeout;
     let limit = StartLimit {
@@ -126,16 +156,22 @@ pub async fn run_for_task(ctx: &Ctx, task: Task) {
             .map_or(ready_by, |d| ready_by.min(d.into())),
         grace: ctx.config.shutdown_grace,
     };
-    // After its task, the worker still has time to exit.
-    let run_limit = task
-        .inflight
-        .time_left()
-        .map(|left| left + ctx.config.shutdown_grace);
-    match start(ctx, &limit, run_limit).await {
+    let run_limit = match queue {
+        // Nobody knows how long tasks will come.
+        Some(_) => None,
+        // After its task, the worker still has time to exit.
+        None => task
+            .inflight
+            .time_left()
+            .map(|left| left + ctx.config.shutdown_grace),
+    };
+    match start(ctx, &limit, run_limit, room).await {
         Ok((mut session, id)) => {
             session.inflight.insert(token, task.inflight);
             session.assignment = Some(Assignment {
-                undelivered: Some(task.response),
+                undelivered: VecDeque::from([task.response]),
+                polls: VecDeque::new(),
+                queue,
             });
             let span = info_span!("worker", id);
             session.run(limit).instrument(span).await;
@@ -172,19 +208,27 @@ impl StartLimit {
     }
 }
 
-/// Launches a worker that may run for `run_limit`. Returns its session and the id to log it under.
+/// Launches a worker that may run for `run_limit`, once `room` is set if there is one. Returns its
+/// session and the id to log it under.
 async fn start<'a>(
     ctx: &'a Ctx,
     limit: &StartLimit,
     run_limit: Option<Duration>,
+    room: Option<CancellationToken>,
 ) -> Result<(Session<'a>, String), End> {
+    let launch = async {
+        if let Some(room) = room {
+            room.cancelled().await;
+        }
+        ctx.launcher.launch(run_limit).await
+    };
     let Launched {
         id,
         input,
         output,
         worker,
         ends_at,
-    } = match limit.apply(ctx, ctx.launcher.launch(run_limit)).await {
+    } = match limit.apply(ctx, launch).await {
         Ok(Ok(launched)) => launched,
         Ok(Err(e)) => return Err(End::Lost(format!("{e:#}"))),
         Err(NotReady::Late) => return Err(End::Lost("it did not start in time".to_string())),
@@ -225,10 +269,48 @@ async fn start<'a>(
     Ok((session, id))
 }
 
-/// What a worker that runs for a single task is there for.
-struct Assignment {
-    /// The task until the worker polls for it.
-    undelivered: Option<Response>,
+/// What a worker is there for that does not serve the dispatcher.
+struct Assignment<'a> {
+    /// Tasks the worker has not polled for yet.
+    undelivered: VecDeque<Response>,
+    /// Polls of the worker that wait for a task.
+    polls: VecDeque<(u64, TaskKind)>,
+    /// Brings more tasks. Without it, the worker runs for a single one.
+    queue: Option<&'a mut MoreTasks>,
+}
+
+impl Assignment<'_> {
+    /// The next poll that can be answered, with its answer.
+    fn next_delivery(&mut self) -> Option<(u64, Response)> {
+        let (poll, task) = self
+            .polls
+            .iter()
+            .enumerate()
+            .find_map(|(poll, (_, kind))| {
+                let task = self.undelivered.iter().position(|r| r.kind() == *kind)?;
+                Some((poll, task))
+            })?;
+        let (id, _) = self.polls.remove(poll)?;
+        Some((id, self.undelivered.remove(task)?))
+    }
+}
+
+/// The next task from the queue of an assignment. `None` when it ended. Waits forever if there is
+/// none to wait for, and from `hold_at` on.
+async fn next_queued(
+    assignment: &mut Option<Assignment<'_>>,
+    hold_at: Option<Instant>,
+) -> Option<Task> {
+    let Some(queue) = assignment.as_mut().and_then(|a| a.queue.as_mut()) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        biased;
+        _ = sleep_until(hold_at.unwrap_or_else(Instant::now)), if hold_at.is_some() => {}
+        task = queue.tasks.recv(), if !queue.ended => return task,
+        else => {}
+    }
+    std::future::pending().await
 }
 
 struct Session<'a> {
@@ -239,8 +321,8 @@ struct Session<'a> {
     in_rx: mpsc::Receiver<Frame>,
     input_open: bool,
     inflight: InFlightMap,
-    /// Set if the worker runs for a single task instead of serving the dispatcher.
-    assignment: Option<Assignment>,
+    /// Set if the worker runs for certain tasks instead of serving the dispatcher.
+    assignment: Option<Assignment<'a>>,
     /// Given to the dispatcher with each poll of this worker.
     tasks_tx: TaskSender,
     tasks_rx: TaskReceiver,
@@ -276,7 +358,17 @@ impl Session<'_> {
         }
         let ctx = self.ctx;
         let handover = self.handover.clone();
-        let handover_at = self.retire_at.map(|at| at - ctx.config.startup_timeout);
+        // Only a pool needs another worker before there is a task for it.
+        let handover_at = self
+            .retire_at
+            .filter(|_| self.assignment.is_none())
+            .map(|at| at - ctx.config.startup_timeout);
+        let evicted = self
+            .assignment
+            .as_ref()
+            .and_then(|a| a.queue.as_ref())
+            .map(|queue| queue.evicted.clone())
+            .unwrap_or_default();
         let taken_over = async {
             handover.successor_ready.cancelled().await;
             sleep(HANDOVER_TIME).await;
@@ -285,6 +377,7 @@ impl Session<'_> {
         let mut tick = interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            let hold_at = self.hold_at();
             tokio::select! {
                 frame = self.in_rx.recv(), if self.input_open => match frame {
                     Some(frame) => {
@@ -298,6 +391,15 @@ impl Session<'_> {
                     }
                 },
                 Some((id, task)) = self.tasks_rx.recv() => self.on_task(id, task),
+                // What still comes when the worker is about to exit stays in the queue.
+                task = next_queued(&mut self.assignment, hold_at), if !self.told_to_exit => {
+                    self.on_queued(task);
+                }
+                _ = evicted.cancelled() => {
+                    info!("Ending the worker to make room for another");
+                    let _ = self.kill("another worker needs its place").await;
+                    return End::ShutDown;
+                }
                 Some(_) = self.closing.join_next(), if !self.closing.is_empty() => {
                     self.shut_down_worker();
                 }
@@ -305,13 +407,7 @@ impl Session<'_> {
                     if let Ok((id, result)) = done {
                         self.reply(id, result);
                     }
-                    let done = self.inflight.is_empty() && self.calls.is_empty();
-                    if done && self.assignment.is_some() && !self.told_to_exit {
-                        self.shut_down_worker();
-                        let deadline = Instant::now() + ctx.config.shutdown_grace;
-                        self.drain_deadline =
-                            Some(self.drain_deadline.map_or(deadline, |d| d.min(deadline)));
-                    }
+                    self.check_assignment();
                 }
                 _ = tick.tick() => {
                     let now = StdInstant::now();
@@ -327,7 +423,7 @@ impl Session<'_> {
                 }
                 at = ctx.shutdown.requested(), if self.drain_deadline.is_none() => {
                     self.drain_deadline = Some(at + ctx.config.shutdown_grace);
-                    // A worker with a single task is told to exit once that is done, as always.
+                    // A worker with an assignment is told to exit once that is done, as always.
                     if self.assignment.is_none() {
                         self.finish_polls();
                     }
@@ -507,13 +603,78 @@ impl Session<'_> {
         }
         match &mut self.assignment {
             None => self.ctx.dispatcher.wait_for_task(kind, id, &self.tasks_tx),
-            // Every other poll of a worker with a single task stays open until it exits.
+            // Polls without a task stay open until the worker exits.
             Some(assignment) => {
-                if let Some(response) = assignment.undelivered.take_if(|r| r.kind() == kind) {
-                    self.hand_over(id, response);
-                }
+                assignment.polls.push_back((id, kind));
+                self.deliver();
             }
         }
+    }
+
+    /// From when on the worker gets no tasks from its queue, because one it has is out of time. If
+    /// that does not end within the grace period the worker is killed, with all its tasks.
+    fn hold_at(&self) -> Option<Instant> {
+        let deadline = self.inflight.values().filter_map(InFlight::next_deadline);
+        let early = self.ctx.config.timeout_grace + HOLD_MARGIN;
+        let now = Instant::now();
+        deadline
+            .min()
+            .map(|d| Instant::from(d).checked_sub(early).unwrap_or(now))
+    }
+
+    /// Answers polls of a worker that has an assignment, as far as there are tasks.
+    fn deliver(&mut self) {
+        while let Some((id, response)) =
+            self.assignment.as_mut().and_then(Assignment::next_delivery)
+        {
+            self.hand_over(id, response);
+        }
+    }
+
+    /// Takes a task from the queue of the assignment, or learns that it ended.
+    fn on_queued(&mut self, task: Option<Task>) {
+        let Some(assignment) = &mut self.assignment else {
+            return;
+        };
+        let Some(queue) = &mut assignment.queue else {
+            return;
+        };
+        match task {
+            Some(task) => {
+                queue.taken += 1;
+                if task.is_expired() {
+                    // It would only get the worker killed.
+                    warn!(task = %task.inflight.label, "Dropping a task that timed out while it waited");
+                    return self.check_assignment();
+                }
+                self.inflight
+                    .insert(task.response.token().to_vec(), task.inflight);
+                assignment.undelivered.push_back(task.response);
+                self.deliver();
+            }
+            None => {
+                queue.ended = true;
+                self.check_assignment();
+            }
+        }
+    }
+
+    /// Once the worker has finished its tasks, tells it to exit unless more can come.
+    fn check_assignment(&mut self) {
+        let Some(assignment) = &self.assignment else {
+            return;
+        };
+        if self.told_to_exit || !self.inflight.is_empty() || !self.calls.is_empty() {
+            return;
+        }
+        if let Some(queue) = &assignment.queue
+            && !queue.ended
+        {
+            return (queue.idle)(queue.taken);
+        }
+        self.shut_down_worker();
+        let deadline = Instant::now() + self.ctx.config.shutdown_grace;
+        self.drain_deadline = Some(self.drain_deadline.map_or(deadline, |d| d.min(deadline)));
     }
 
     fn on_task(&mut self, id: u64, task: Task) {

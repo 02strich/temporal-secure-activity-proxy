@@ -60,6 +60,20 @@ lifecycle = "per-task"
 max_concurrent_tasks = 10
 ```
 
+```toml
+# A process for each workflow ID, shared by all its activities.
+lifecycle = "per-session"
+max_sessions = 10
+session_idle_timeout = "5m"
+```
+
+`per-session` lets activities of a workflow use what earlier ones left in memory or on
+disk, and keeps workflows apart. A session ends when it had no activity for
+`session_idle_timeout`. It also ends early, and its files are lost, when an activity
+runs past its timeout or when more than `max_sessions` workflows need a process. So
+set `max_sessions` to at least the number of workflows active at the same time.
+Section 2.4 of the [spec](docs/SPEC.md#24-lifecycle--per-session) has the details.
+
 `per-task` keeps tasks apart, but each one pays for starting the worker, and that
 time counts against the task's timeout.
 
@@ -91,7 +105,7 @@ required, the proxy does not choose for you:
 | `"bubblewrap"`   | on this machine, Linux                      | `bwrap` and permission to create user namespaces |
 | `"modal"`        | in the cloud, on [Modal](https://modal.com) | a Modal account and an image with the worker     |
 
-Sections 2.4 to 2.7 of the [spec](docs/SPEC.md#24-sandbox) have all settings.
+Sections 2.5 to 2.8 of the [spec](docs/SPEC.md#25-sandbox) have all settings.
 
 ### `sandbox-exec`
 
@@ -133,7 +147,8 @@ network = false
 ### `modal`
 
 The worker can use only what is in its image, and not the network. Each worker gets a
-sandbox of its own on Modal, and with `lifecycle = "per-task"` so does each task:
+sandbox of its own on Modal. So with `lifecycle = "per-task"` each task gets one, and
+with `"per-session"` each workflow ID:
 
 ```toml
 task_queue = "untrusted"
@@ -153,7 +168,10 @@ names them.
 
 A sandbox and its worker take 2 to 3 seconds to start. With `"per-task"`, every task waits for that,
 and it counts against the task's timeouts. With `"pool"`, tasks don't wait, but the
-sandboxes run and cost money as long as the proxy does.
+sandboxes run and cost money as long as the proxy does. With `"per-session"`, only the
+first activity of a workflow ID waits, and the sandbox costs money until
+`session_idle_timeout` after the last. No session outlives the sandbox's `lifetime`, 1h
+by default.
 
 `cargo test -- --ignored` runs the tests that need a Modal account.
 

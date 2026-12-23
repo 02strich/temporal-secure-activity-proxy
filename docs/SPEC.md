@@ -32,10 +32,12 @@ such as `"500ms"`, `"5s"` or `"2m"`.
 | `task_queue`            | required                      | Task queue to serve.                                                                                                     |
 | `command`               | required                      | Worker program and arguments, as a list. Not run through a shell. Relative paths start at the proxy's working directory. |
 | `pass_env`              | see 2.1                       | Names of the environment variables the worker gets, as a list. Replaces the default list.                                |
-| `[sandbox]`             | none                          | Section that confines the worker (2.4). Without it the worker is a plain child process.                                  |
-| `lifecycle`             | `"pool"`                      | `"pool"`: long-lived worker processes (2.2). `"per-task"`: one process for each task (2.3).                              |
+| `[sandbox]`             | none                          | Section that confines the worker (2.5). Without it the worker is a plain child process.                                  |
+| `lifecycle`             | `"pool"`                      | `"pool"`: long-lived worker processes (2.2). `"per-task"`: one for each task (2.3). `"per-session"`: one for each workflow ID (2.4). |
 | `pool_size`             | `1`                           | Number of worker processes. Only with `lifecycle = "pool"`.                                                              |
 | `max_concurrent_tasks`  | `10`                          | Most tasks at once, for each of activities and Nexus. Only with `lifecycle = "per-task"`.                                |
+| `max_sessions`          | `10`                          | Most worker processes at once, for each of activities and Nexus. Only with `lifecycle = "per-session"`.                  |
+| `session_idle_timeout`  | `"5m"`                        | How long a worker waits for another activity of its workflow ID. Only with `lifecycle = "per-session"`.                  |
 | `deployment_name`       | none                          | Worker deployment name. Turns worker versioning on (1.3).                                                                |
 | `deployment_version`    | none                          | Build ID of the worker deployment version. Goes together with `deployment_name`.                                         |
 | `activities`            | `true`                        | Serve activity tasks.                                                                                                    |
@@ -43,7 +45,7 @@ such as `"500ms"`, `"5s"` or `"2m"`.
 | `max_concurrent_polls`  | `5`                           | Most server polls open at once, for each of activities and Nexus.                                                        |
 | `timeout_grace`         | `"5s"`                        | Time a task may run past its timeout before its worker is killed.                                                        |
 | `startup_timeout`       | `"30s"`                       | Time a new worker has to start and complete the handshake.                                                               |
-| `shutdown_grace`        | `"30s"`                       | Time a worker has to exit, from the shutdown signal (7) or from the end of its only task (2.3).                          |
+| `shutdown_grace`        | `"30s"`                       | Time a worker has to exit, from the shutdown signal (7) or from when it gets no more tasks (2.3, 2.4).                   |
 
 ### 1.3 Worker versioning
 
@@ -70,7 +72,7 @@ The proxy's identity on every request to the server is
 2. The worker's environment holds only the variables named in `pass_env`, with the
    values the proxy was started with. A variable the proxy does not have is left
    out. The default is `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` and `TZ`.
-   With the `"modal"` sandbox (2.7) the default is none.
+   With the `"modal"` sandbox (2.8) the default is none.
    Patterns are not supported. Naming a `TEMPORAL_*` variable is an error, because
    these give access to the server.
 3. The proxy sends `Hello` with the namespace, task queue, identity and
@@ -104,23 +106,56 @@ The proxy's identity on every request to the server is
    restarted. The task is reported as in section 6, and a retry by the server
    gets a new process.
 
-### 2.4 Sandbox
+### 2.4 `lifecycle = "per-session"`
 
-A `[sandbox]` section in the config file confines every worker, in both
-lifecycles. Its `type` names one of these, and the other settings depend on it:
+1. All activities of a workflow ID go to the same worker process. What they leave in
+   its memory, its private directory and its sandbox is there for the next activity.
+   With a sandbox (2.5), workflows with other IDs cannot see it, except for what is
+   in the `write` paths they share. A new run with the same workflow ID gets the same
+   worker, if that still runs.
+2. The proxy starts the worker when it has received the first activity of a workflow
+   ID. That activity's timeouts include the time to start.
+3. Activities of a workflow that run at the same time run in the same worker at the
+   same time.
+4. A worker that has had no activity for `session_idle_timeout` is sent `Shutdown`,
+   and killed if it still runs `shutdown_grace` later. The proxy does not know when
+   a workflow ends, so its worker also stays for that long.
+5. At most `max_sessions` workers run at once for activities. When that many run and
+   an activity of another workflow ID comes, the proxy kills the worker that was idle
+   for the longest and logs a warning. While all of them have activities, it takes no
+   activity from the server, not even for the workflows they belong to. To keep
+   sessions until their timeout, `max_sessions` must be at least the number of
+   workflows that are active at the same time.
+6. When a worker exits or is killed, what it held is lost. The next activity of that
+   workflow ID gets a new worker in an empty sandbox. That goes for a retry after a
+   timeout as well (5.5).
+7. While an activity is past its timeout, or less than 500ms before it, the worker
+   gets no others. They wait until it has finished or the worker is killed, and then
+   go to the next. One that times out while it waits is dropped, because the server
+   has already timed it out.
+8. An activity that no workflow started and a Nexus task have no workflow ID. Each
+   gets a worker of its own, as in 2.3. For Nexus, `max_sessions` is a limit of its
+   own.
+9. Sessions belong to one proxy. If several proxies serve the task queue, activities
+   of one workflow ID can go to each of them and so to several workers.
+
+### 2.5 Sandbox
+
+A `[sandbox]` section in the config file confines every worker, in every
+lifecycle. Its `type` names one of these, and the other settings depend on it:
 
 | `type`           | Workers run                   | Section |
 | ---------------- | ----------------------------- | ------- |
-| `"sandbox-exec"` | on the proxy's machine, macOS | 2.5     |
-| `"bubblewrap"`   | on the proxy's machine, Linux | 2.6     |
-| `"modal"`        | in the cloud, on Modal        | 2.7     |
+| `"sandbox-exec"` | on the proxy's machine, macOS | 2.6     |
+| `"bubblewrap"`   | on the proxy's machine, Linux | 2.7     |
+| `"modal"`        | in the cloud, on Modal        | 2.8     |
 
 1. The proxy uses the type the config file names and without the section it runs
    workers unconfined, on every system.
 2. The proxy tries the sandbox once at startup. If it does not work the proxy exits
    with an error. It never falls back to another sandbox or to none.
 
-### 2.5 `type = "sandbox-exec"`
+### 2.6 `type = "sandbox-exec"`
 
 Uses `sandbox-exec`, which is part of macOS.
 
@@ -148,7 +183,7 @@ Uses `sandbox-exec`, which is part of macOS.
    `TEMPORAL_TLS_CLIENT_KEY_DATA` or a `TEMPORAL_GRPC_META_*` variable. These
    belong in `temporal.toml`, which the worker cannot read unless it is listed.
 
-### 2.6 `type = "bubblewrap"`
+### 2.7 `type = "bubblewrap"`
 
 Uses the `bwrap` program on Linux, which has to be installed and needs permission
 to create user namespaces.
@@ -174,7 +209,7 @@ to create user namespaces.
 5. The worker sees only its own processes, and is killed when the proxy dies for
    whatever reason.
 
-### 2.7 `type = "modal"`
+### 2.8 `type = "modal"`
 
 Uses a virtual machine on [Modal](https://modal.com), which Modal calls a sandbox.
 Every worker gets one of its own.
@@ -187,7 +222,7 @@ Every worker gets one of its own.
 | `region`     | none     | Modal region, such as `"us-east"`. Without it Modal picks one.                                   |
 | `cpu`        | `1.0`    | Physical cores for each worker.                                                                  |
 | `memory_mib` | `1024`   | Memory for each worker.                                                                          |
-| `lifetime`   | `"1h"`   | How long a sandbox lasts, at most `"24h"`, see 6. Only with `lifecycle = "pool"`.                |
+| `lifetime`   | `"1h"`   | How long a sandbox lasts, at most `"24h"`, see 6 and 7. Not with `lifecycle = "per-task"`.       |
 | `network`    | `false`  | Whether the workers can use the network.                                                         |
 
 1. The Modal token comes from `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` or from
@@ -197,10 +232,10 @@ Every worker gets one of its own.
    machine.
 3. The proxy creates a sandbox for each worker and starts the worker in it. Workers
    cannot see each other's files and processes. With `lifecycle = "per-task"` that
-   goes for tasks as well.
+   goes for tasks as well, with `"per-session"` for workflow IDs.
 4. A sandbox and its worker take 2 to 3 seconds to start. With `"per-task"` this is
    part of every task and counts against its timeouts, the heartbeat timeout
-   included.
+   included. With `"per-session"` it is part of the first activity.
 5. The proxy has Modal end the sandbox when its worker has exited or has to be
    killed (2.1, 2.3, 5, 7). Everything in it ends with it.
 6. `"pool"`: the proxy replaces a worker before its sandbox reaches its `lifetime`.
@@ -209,20 +244,26 @@ Every worker gets one of its own.
    `shutdown_grace` to finish those it has. Then it is killed, and unfinished tasks
    are lost (6). `lifetime` must be at least 120s longer than `startup_timeout` and
    `shutdown_grace` together.
-7. If the proxy crashes, Modal ends the sandboxes at their time limit. For
+7. `"per-session"`: `lifetime` is also the most a session can last. `shutdown_grace`
+   and 10s before its end, the worker gets no more activities and has
+   `shutdown_grace` to finish those it has. Then it is killed, and unfinished ones are
+   lost (6). The next activity gets a new sandbox, without the files of the old one.
+   `lifetime` has the same minimum as for `"pool"`.
+8. If the proxy crashes, Modal ends the sandboxes at their time limit. For
    `"per-task"` that is 10s after the task's deadline and `shutdown_grace` have
-   passed, but at most 24h after the start. For `"pool"` it is the `lifetime`.
-8. The proxy starts a sandbox and runs a command in it at startup. If that does not
+   passed, but at most 24h after the start. For the others it is the `lifetime`.
+9. The proxy starts a sandbox and runs a command in it at startup. If that does not
    work, it exits with an error. The first start with an image takes longer, because
    Modal fetches the image.
-9. The proxy connects to `api.modal.com` and `*.w.modal.host` directly. It does not
-   use an HTTP proxy.
+10. The proxy connects to `api.modal.com` and `*.w.modal.host` directly. It does not
+    use an HTTP proxy.
 
 ## 3. Polling and dispatch
 
 The proxy polls the server itself and hands each task to someone who waits for
 one: in `pool` mode a worker poll, in `per-task` mode a free place for another
-process. Activities and Nexus are handled separately and by the same rules.
+process, and in `per-session` mode a place without activities. Activities and
+Nexus are handled separately and by the same rules.
 
 1. A task goes to whoever has waited longest. In `pool` mode that is the oldest
    open worker poll across all processes. Which server poll returned the task
@@ -237,8 +278,8 @@ process. Activities and Nexus are handled separately and by the same rules.
    wait until the worker exits.
 5. Server polls belong to the proxy, not to a worker process, and stay open when
    a worker goes away. If such a poll returns a task while nobody waits, the task
-   is reported to the server as in section 6. The proxy never keeps a task for
-   later.
+   is reported to the server as in section 6. The proxy keeps a task for later only in
+   `per-session` mode, until the worker of its workflow ID can take it (2.4).
 6. A task that was matched to a worker poll but not sent before the worker was
    gone is reported in the same way.
 7. After a failed server poll, the proxy waits 100ms before the next, doubling up
@@ -266,7 +307,7 @@ process. Activities and Nexus are handled separately and by the same rules.
 3. A Nexus task's deadline is its `Request-Timeout`, or 60s if it has none,
    plus `timeout_grace`.
 4. Deadlines count from when the proxy received the task from the server. In
-   `per-task` mode this includes the time to start the process.
+   `per-task` and `per-session` mode this includes the time to start the process.
 5. When a task passes its deadline, the proxy kills the worker process. It does
    not report that task, because the server has already timed it out.
 
@@ -290,8 +331,8 @@ On the first SIGINT or SIGTERM:
    Otherwise, and after the 5s, it cancels them. A task the server hands out at
    the moment of a cancelled poll is retried only after its timeout.
 3. Then it sends `Shutdown` to the pool workers and keeps serving their
-   heartbeats and responses until they exit. A `per-task` worker finishes its
-   task and exits as usual.
+   heartbeats and responses until they exit. A `per-task` or `per-session` worker
+   finishes its tasks and exits.
 4. Workers still running `shutdown_grace` after the signal are killed.
 5. Tasks a worker still held are reported as in section 6.
 6. The proxy exits with status 0.
@@ -309,7 +350,7 @@ A second signal makes the proxy exit at once with status 130.
   to services on the same machine and to the Temporal server. On Linux that
   includes abstract Unix sockets, which have a name but no path.
 - **macOS:** the sandbox is for development. Apple has deprecated `sandbox-exec`.
-  A worker can read the environment of the user's other programs (2.5). A process
+  A worker can read the environment of the user's other programs (2.6). A process
   that leaves the worker's process group outlives it, though it stays in the
   sandbox.
 - **Linux kernel:** system calls are not filtered, so a kernel bug can be a way
@@ -317,7 +358,7 @@ A second signal makes the proxy exit at once with status 130.
 - **Orphans:** if the proxy crashes, gets SIGKILL or a second signal, it does not
   kill its workers, except in the Linux sandbox. Their stdin closes, which makes a
   well-behaved worker exit. On Modal it stays open, and they run, and cost money,
-  until their time limit (2.7).
+  until their time limit (2.8).
 - **Modal client:** Modal has no official client for Rust. The proxy uses
   `terse-modal`, a port of Modal's Go client that also presents itself to Modal as
   that client.

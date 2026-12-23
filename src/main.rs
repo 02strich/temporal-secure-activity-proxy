@@ -12,6 +12,7 @@ mod launcher;
 mod server;
 mod session;
 mod tasks;
+mod workflow_sessions;
 
 use clap::Parser;
 use config::{Config, Lifecycle};
@@ -23,6 +24,7 @@ use tasks::TaskKind;
 use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use workflow_sessions::{Job, Limits};
 
 /// Wait before a pool worker is restarted. Doubles up to the maximum while it keeps failing.
 const MIN_RESTART_DELAY: Duration = Duration::from_millis(500);
@@ -127,6 +129,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 }
             }
         }
+        Lifecycle::PerSession => {
+            if ctx.config.activities {
+                runners.spawn(run_sessions(ctx.clone()));
+            }
+            // Nexus tasks have no workflow ID, so each is a session of its own.
+            for _ in 0..if ctx.config.nexus {
+                ctx.config.max_sessions()
+            } else {
+                0
+            } {
+                runners.spawn(run_tasks(ctx.clone(), TaskKind::Nexus));
+            }
+        }
     }
     ctx.shutdown.requested().await;
     ctx.dispatcher.close().await;
@@ -146,6 +161,28 @@ async fn run_tasks(ctx: Arc<Ctx>, kind: TaskKind) {
         };
         session::run_for_task(&ctx, task).await;
     }
+}
+
+/// Runs a worker process for each workflow ID that has activities, until shutdown.
+async fn run_sessions(ctx: Arc<Ctx>) {
+    let limits = Limits {
+        max_sessions: ctx.config.max_sessions(),
+        idle_timeout: ctx.config.session_idle_timeout(),
+    };
+    let run_worker = |mut job: Job| {
+        let ctx = ctx.clone();
+        async move {
+            session::run_assigned(&ctx, job.task, job.queue.as_mut(), job.room).await;
+            job.queue
+        }
+    };
+    workflow_sessions::run(
+        &ctx.dispatcher,
+        limits,
+        ctx.shutdown.requested(),
+        run_worker,
+    )
+    .await;
 }
 
 /// Keeps one place in the pool filled: runs one worker process after another until shutdown.

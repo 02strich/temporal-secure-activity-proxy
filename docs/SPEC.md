@@ -115,11 +115,10 @@ lifecycles. Its `type` names one of these, and the other settings depend on it:
 | `"bubblewrap"`   | on the proxy's machine, Linux | 2.6     |
 | `"modal"`        | in the cloud, on Modal        | 2.7     |
 
-1. The proxy uses the type the config file names and never picks one by operating
-   system. Without the section it runs workers unconfined, on every system.
-2. The proxy tries the sandbox once at startup. If it does not work, for example
-   because it belongs to another operating system, the proxy exits with an error. It
-   never falls back to another sandbox or to none.
+1. The proxy uses the type the config file names and without the section it runs
+   workers unconfined, on every system.
+2. The proxy tries the sandbox once at startup. If it does not work the proxy exits
+   with an error. It never falls back to another sandbox or to none.
 
 ### 2.5 `type = "sandbox-exec"`
 
@@ -198,7 +197,9 @@ All workers of a proxy share it.
    `setsid`. `command` is run in the image. Nothing is copied from the proxy's
    machine.
 3. The proxy keeps one sandbox and starts every worker in it as a process of its
-   own. All tasks share the sandbox, see section 8.
+   own. All tasks share the sandbox, because starting one takes 2 to 3 seconds and a
+   process in a running one well under a second. The price is that tasks are not kept
+   apart, see section 8.
 4. Modal ends the sandbox when it had no worker for `idle_timeout`. With
    `lifecycle = "per-task"` that happens when there are no tasks, and the next task
    gets a new sandbox. With `"pool"` there is always a worker, so the sandbox runs,

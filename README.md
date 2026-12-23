@@ -82,10 +82,22 @@ Logs go to stderr; `RUST_LOG` sets the level.
 
 ## Sandbox
 
-A `[sandbox]` section at the end of the config file confines the worker. It can
-then read only the operating system's programs and libraries, write only to a
-private directory that is deleted afterwards, and not use the network. List what
-else it needs. For a worker that runs on Homebrew's Python:
+A `[sandbox]` section at the end of the config file confines the worker. `type` is
+required, the proxy does not choose for you:
+
+| `type`           | Workers run                                 | Needs                                            |
+| ---------------- | ------------------------------------------- | ------------------------------------------------ |
+| `"sandbox-exec"` | on this machine, macOS                      | nothing, macOS has it                            |
+| `"bubblewrap"`   | on this machine, Linux                      | `bwrap` and permission to create user namespaces |
+| `"modal"`        | in the cloud, on [Modal](https://modal.com) | a Modal account and an image with the worker     |
+
+Sections 2.4 to 2.7 of the [spec](docs/SPEC.md#24-sandbox) have all settings.
+
+### `sandbox-exec`
+
+The worker can read only the operating system's programs and libraries, write only
+to a private directory that is deleted afterwards, and not use the network. List
+what else it needs. For a worker that runs on Homebrew's Python:
 
 ```toml
 task_queue = "untrusted"
@@ -98,19 +110,31 @@ write = []
 network = false
 ```
 
-`type` is required, the proxy does not choose for you:
+Keep the API key and other credentials in `temporal.toml`: the proxy does not start
+while they are in its environment, because the worker could read them there.
 
-- `"sandbox-exec"` for macOS, which has it already.
-- `"bubblewrap"` for Linux. Needs `bwrap` and permission to create user namespaces.
+### `bubblewrap`
 
-With `sandbox-exec`, keep the API key and other
-credentials in `temporal.toml`: the proxy does not start while they
-are in its environment, because the worker could read them there.
+The worker can read only the operating system's programs and libraries, write only
+to a private directory that is deleted afterwards, and not use the network. List
+what else it needs. For a worker with a Python environment of its own:
 
-### On Modal
+```toml
+task_queue = "untrusted"
+command = ["/srv/worker/.venv/bin/python", "-u", "/srv/worker/worker.py"]
 
-`type = "modal"` runs the workers on [Modal](https://modal.com) instead of on the
-proxy's machine, each task in a process of its own:
+[sandbox]
+type = "bubblewrap"
+read = ["/srv/worker"]
+write = []
+network = false
+```
+
+### `modal`
+
+The worker can use only what is in its image, and not the network. It runs in one
+sandbox on Modal that all tasks share, each task in a process of its own. This needs
+`lifecycle = "per-task"`:
 
 ```toml
 task_queue = "untrusted"
@@ -119,17 +143,15 @@ lifecycle = "per-task"
 
 [sandbox]
 type = "modal"
+app = "my-workers" # created if it does not exist
 image = "docker.io/acme/worker:1" # or "im-..." for one built on Modal
-region = "us-east"
+network = false
 ```
 
 Set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` for the proxy. The image needs the
 worker, `sh` and `setsid`. No environment variables are passed unless `pass_env`
-names them.
-
-The proxy starts one sandbox and uses it for all tasks. When there has been no task
-for `idle_timeout`, Modal ends it, and the next task starts a new one.
-[Section 2.5](docs/SPEC.md#25-workers-on-modal) of the spec has all settings.
+names them. When there has been no task for `idle_timeout`, Modal ends the sandbox,
+and the next task starts a new one.
 
 **Tasks on Modal are not kept apart yet.** They share the sandbox's files and
 processes, so do not use this for tasks that must not see each other.

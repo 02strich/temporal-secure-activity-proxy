@@ -11,7 +11,7 @@ use std::{
 
 /// Less would leave hardly any time to use a sandbox again.
 const MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Modal's own limit.
+/// The longest a sandbox in the cloud can last.
 const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a worker process lives.
@@ -52,6 +52,28 @@ pub struct LocalSandbox {
     pub network: bool,
 }
 
+impl LocalSandbox {
+    fn check(&self, config: &Config) -> anyhow::Result<()> {
+        for path in self.read.iter().chain(&self.write) {
+            ensure!(
+                path.is_absolute(),
+                "sandbox: {path:?} must be an absolute path"
+            );
+            ensure!(
+                path.parent().is_some(),
+                "sandbox: allowing {path:?} would allow everything"
+            );
+        }
+        // The worker's working directory is not the proxy's.
+        let program = Path::new(&config.command[0]);
+        ensure!(
+            program.is_absolute() || program.components().count() == 1,
+            "command: {program:?} must be an absolute path or a name to find in PATH when there is a sandbox"
+        );
+        Ok(())
+    }
+}
+
 /// The sandbox on Modal that the workers share.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +81,6 @@ pub struct ModalConfig {
     /// A public image in a registry, or the id of an image on Modal (`im-...`).
     pub image: String,
     /// The Modal app the sandboxes belong to. Created if it does not exist.
-    #[serde(default = "default_modal_app")]
     pub app: String,
     /// Where to run. Without it Modal picks a region.
     pub region: Option<String>,
@@ -77,6 +98,48 @@ pub struct ModalConfig {
     pub lifetime: Duration,
     #[serde(default)]
     pub network: bool,
+}
+
+impl ModalConfig {
+    fn check(&self, config: &Config) -> anyhow::Result<()> {
+        ensure!(
+            config.lifecycle == Lifecycle::PerTask,
+            "sandbox: \"modal\" needs lifecycle = \"per-task\", because a sandbox with a worker in it is never idle"
+        );
+        for (name, value) in [("image", &self.image), ("app", &self.app)] {
+            ensure!(
+                !value.trim().is_empty(),
+                "sandbox: {name} must not be empty"
+            );
+        }
+        for (name, value) in [
+            ("idle_timeout", self.idle_timeout),
+            ("lifetime", self.lifetime),
+        ] {
+            ensure!(
+                value.subsec_nanos() == 0,
+                "sandbox: {name} must be in whole seconds"
+            );
+        }
+        ensure!(
+            self.idle_timeout >= MIN_IDLE_TIMEOUT,
+            "sandbox: idle_timeout must be at least {MIN_IDLE_TIMEOUT:?}"
+        );
+        ensure!(
+            self.idle_timeout <= self.lifetime && self.lifetime <= MAX_LIFETIME,
+            "sandbox: lifetime must be between idle_timeout and 24h"
+        );
+        ensure!(
+            self.cpu.is_finite() && self.cpu > 0.0 && self.memory_mib > 0,
+            "sandbox: cpu and memory_mib must be more than 0"
+        );
+        if let Some(name) = config.pass_env().iter().find(|n| n.starts_with("MODAL_")) {
+            bail!(
+                "pass_env: {name} is not allowed, because MODAL_ variables give access to the Modal account"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,7 +192,10 @@ impl Config {
             (Some(names), _) => names.clone(),
             // This machine's paths mean nothing in Modal's.
             (None, Some(SandboxConfig::Modal(_))) => vec![],
-            (None, _) => default_pass_env(),
+            // What common programs need to be found and to run, and nothing likely to be a secret.
+            (None, _) => ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"]
+                .map(String::from)
+                .to_vec(),
         }
     }
 
@@ -181,9 +247,9 @@ impl Config {
         match &config.sandbox {
             None => {}
             Some(SandboxConfig::SandboxExec(local) | SandboxConfig::Bubblewrap(local)) => {
-                config.check_local(local)?
+                local.check(&config)?
             }
-            Some(SandboxConfig::Modal(modal)) => config.check_modal(modal)?,
+            Some(SandboxConfig::Modal(modal)) => modal.check(&config)?,
         }
         ensure!(
             config.activities || config.nexus,
@@ -206,77 +272,10 @@ impl Config {
         );
         Ok(config)
     }
-
-    fn check_local(&self, sandbox: &LocalSandbox) -> anyhow::Result<()> {
-        for path in sandbox.read.iter().chain(&sandbox.write) {
-            ensure!(
-                path.is_absolute(),
-                "sandbox: {path:?} must be an absolute path"
-            );
-            ensure!(
-                path.parent().is_some(),
-                "sandbox: allowing {path:?} would allow everything"
-            );
-        }
-        // The worker's working directory is not the proxy's.
-        let program = Path::new(&self.command[0]);
-        ensure!(
-            program.is_absolute() || program.components().count() == 1,
-            "command: {program:?} must be an absolute path or a name to find in PATH when there is a sandbox"
-        );
-        Ok(())
-    }
-
-    fn check_modal(&self, modal: &ModalConfig) -> anyhow::Result<()> {
-        ensure!(
-            self.lifecycle == Lifecycle::PerTask,
-            "sandbox: \"modal\" needs lifecycle = \"per-task\", because a sandbox with a worker in it is never idle"
-        );
-        for (name, value) in [("image", &modal.image), ("app", &modal.app)] {
-            ensure!(
-                !value.trim().is_empty(),
-                "sandbox: {name} must not be empty"
-            );
-        }
-        for (name, value) in [
-            ("idle_timeout", modal.idle_timeout),
-            ("lifetime", modal.lifetime),
-        ] {
-            ensure!(
-                value.subsec_nanos() == 0,
-                "sandbox: {name} must be in whole seconds"
-            );
-        }
-        ensure!(
-            modal.idle_timeout >= MIN_IDLE_TIMEOUT,
-            "sandbox: idle_timeout must be at least {MIN_IDLE_TIMEOUT:?}"
-        );
-        ensure!(
-            modal.idle_timeout <= modal.lifetime && modal.lifetime <= MAX_LIFETIME,
-            "sandbox: lifetime must be between idle_timeout and 24h"
-        );
-        ensure!(
-            modal.cpu.is_finite() && modal.cpu > 0.0 && modal.memory_mib > 0,
-            "sandbox: cpu and memory_mib must be more than 0"
-        );
-        if let Some(name) = self.pass_env().iter().find(|n| n.starts_with("MODAL_")) {
-            bail!(
-                "pass_env: {name} is not allowed, because MODAL_ variables give access to the Modal account"
-            );
-        }
-        Ok(())
-    }
 }
 
 fn enabled() -> bool {
     true
-}
-
-/// What common programs need to be found and to run, and nothing likely to be a secret.
-fn default_pass_env() -> Vec<String> {
-    ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"]
-        .map(String::from)
-        .to_vec()
 }
 
 fn is_env_name(name: &str) -> bool {
@@ -287,10 +286,6 @@ fn is_env_name(name: &str) -> bool {
 
 fn default_max_concurrent_polls() -> usize {
     5
-}
-
-fn default_modal_app() -> String {
-    env!("CARGO_PKG_NAME").to_string()
 }
 
 fn default_modal_cpu() -> f64 {
@@ -384,36 +379,37 @@ mod tests {
                 "{REQUIRED}\n{rest}\n[sandbox]\ntype = \"modal\"\n{sandbox}"
             ))
         };
-        const IMAGE: &str = "image = \"python:3.13\"";
+        const REQUIRED_MODAL: &str = "app = \"workers\"\nimage = \"python:3.13\"";
         const PER_TASK: &str = "lifecycle = \"per-task\"";
-        let config = parse(&format!("{IMAGE}\ncpu = 2"), PER_TASK).unwrap();
+        let config = parse(&format!("{REQUIRED_MODAL}\ncpu = 2"), PER_TASK).unwrap();
         assert!(config.pass_env().is_empty());
         let Some(SandboxConfig::Modal(modal)) = config.sandbox else {
             panic!("not Modal");
         };
         assert_eq!((modal.cpu, modal.network), (2.0, false));
         for (sandbox, rest, want) in [
-            ("", PER_TASK, "image"),
-            (IMAGE, "", "per-task"),
-            (&format!("{IMAGE}\nread = []"), PER_TASK, "read"),
+            ("app = \"workers\"", PER_TASK, "image"),
+            ("image = \"python:3.13\"", PER_TASK, "app"),
+            (REQUIRED_MODAL, "", "per-task"),
+            (&format!("{REQUIRED_MODAL}\nread = []"), PER_TASK, "read"),
             (
-                &format!("{IMAGE}\nidle_timeout = \"2s\""),
+                &format!("{REQUIRED_MODAL}\nidle_timeout = \"2s\""),
                 PER_TASK,
                 "idle_timeout",
             ),
             (
-                &format!("{IMAGE}\nidle_timeout = \"10500ms\""),
+                &format!("{REQUIRED_MODAL}\nidle_timeout = \"10500ms\""),
                 PER_TASK,
                 "whole seconds",
             ),
             (
-                &format!("{IMAGE}\nlifetime = \"30s\""),
+                &format!("{REQUIRED_MODAL}\nlifetime = \"30s\""),
                 PER_TASK,
                 "lifetime",
             ),
-            (&format!("{IMAGE}\ncpu = 0"), PER_TASK, "cpu"),
+            (&format!("{REQUIRED_MODAL}\ncpu = 0"), PER_TASK, "cpu"),
             (
-                IMAGE,
+                REQUIRED_MODAL,
                 &format!("{PER_TASK}\npass_env = [\"MODAL_TOKEN_SECRET\"]"),
                 "MODAL_TOKEN_SECRET",
             ),

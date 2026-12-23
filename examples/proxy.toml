@@ -11,4 +11,5 @@ timeout_grace = "2s"
 # Or runs it on Modal, from an image that has it. Needs `lifecycle = "per-task"` above.
 # [sandbox]
 # type = "modal"
+# app = "my-workers"
 # image = "docker.io/acme/worker:1"

@@ -26,8 +26,9 @@ pub trait Launcher: Send + Sync {
     /// Starts one worker. The caller limits how long this may take by dropping the future, which
     /// must not leave anything of the worker behind.
     ///
-    /// The caller also kills a worker that runs for longer than `limit`. A launcher whose workers
-    /// can outlive the proxy has to do that without it.
+    /// `limit` is the longest the worker may run, if there is a limit. Normally the caller kills it
+    /// in time. But if the proxy crashes, a worker on another machine goes on, so a launcher for
+    /// such workers must also have that machine end them after `limit`. Others can ignore it.
     fn launch(&self, limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>>;
 }
 

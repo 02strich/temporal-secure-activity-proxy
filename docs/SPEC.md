@@ -70,7 +70,7 @@ The proxy's identity on every request to the server is
 2. The worker's environment holds only the variables named in `pass_env`, with the
    values the proxy was started with. A variable the proxy does not have is left
    out. The default is `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` and `TZ`.
-   With the `"modal"` sandbox (2.5) the default is none.
+   With the `"modal"` sandbox (2.7) the default is none.
    Patterns are not supported. Naming a `TEMPORAL_*` variable is an error, because
    these give access to the server.
 3. The proxy sends `Hello` with the namespace, task queue, identity and
@@ -106,24 +106,35 @@ The proxy's identity on every request to the server is
 
 ### 2.4 Sandbox
 
-A `[sandbox]` section in the config file confines every worker. Its `type` says
-how, and what the other settings are. For `"modal"` see 2.5. The rest of this
-section is about the two that run workers on the proxy's machine, in both
-lifecycles:
+A `[sandbox]` section in the config file confines every worker. Its `type` names
+one of these, and the other settings depend on it:
 
-| Setting   | Default  | Meaning                                                             |
-| --------- | -------- | ------------------------------------------------------------------- |
-| `type`    | required | `"sandbox-exec"` or `"bubblewrap"`.                                 |
-| `read`    | `[]`     | Files and directories the worker can read and run programs from.    |
-| `write`   | `[]`     | Files and directories the worker can also change.                   |
-| `network` | `false`  | Whether the worker can use the network, local services included.    |
+| `type`           | Workers run                   | `lifecycle`            | Section |
+| ---------------- | ----------------------------- | ---------------------- | ------- |
+| `"sandbox-exec"` | on the proxy's machine, macOS | `"pool"`, `"per-task"` | 2.5     |
+| `"bubblewrap"`   | on the proxy's machine, Linux | `"pool"`, `"per-task"` | 2.6     |
+| `"modal"`        | in the cloud, on Modal        | `"per-task"`           | 2.7     |
 
-`sandbox-exec` is part of macOS. `bubblewrap` runs on Linux and needs the `bwrap`
-program. The proxy uses the one the config file names and never picks one by
-operating system. Without the section it runs workers unconfined, on every system.
+1. The proxy uses the type the config file names and never picks one by operating
+   system. Without the section it runs workers unconfined, on every system.
+2. The proxy tries the sandbox once at startup. If it does not work, for example
+   because it belongs to another operating system, the proxy exits with an error. It
+   never falls back to another sandbox or to none.
+3. A `lifecycle` that the type does not support is an error at startup.
 
-1. Besides these paths a worker can read only the programs and libraries of the
-   operating system. Everything else has to be listed, such as the worker's own
+### 2.5 `type = "sandbox-exec"`
+
+Uses `sandbox-exec`, which is part of macOS.
+
+| Setting   | Default  | Meaning                                                          |
+| --------- | -------- | ---------------------------------------------------------------- |
+| `type`    | required | `"sandbox-exec"`.                                                |
+| `read`    | `[]`     | Files and directories the worker can read and run programs from. |
+| `write`   | `[]`     | Files and directories the worker can also change.                |
+| `network` | `false`  | Whether the worker can use the network, local services included. |
+
+1. Besides the listed paths a worker can read only the programs and libraries of
+   the operating system. Everything else has to be listed, such as the worker's own
    code and a Python that is not part of the system.
 2. Each worker gets an empty private directory. It is the worker's working
    directory, and `HOME` and `TMPDIR` point to it. It is deleted when the worker
@@ -133,33 +144,56 @@ operating system. Without the section it runs workers unconfined, on every syste
    its arguments must be absolute.
 4. A worker cannot signal or debug the proxy or other processes. With `network`
    on, it still cannot reach Unix sockets by their path.
-5. The proxy tries the sandbox once at startup. If it does not work,
-   for example because it belongs to another operating system, the proxy exits with
-   an error. It never falls back to another sandbox or to none.
-6. `sandbox-exec`: on macOS every process can read the environment that the user's other processes
+5. On macOS every process can read the environment that the user's other processes
    were started with, sandboxed or not. The proxy therefore refuses to start with
    this sandbox while its own environment has `TEMPORAL_API_KEY`,
    `TEMPORAL_TLS_CLIENT_KEY_DATA` or a `TEMPORAL_GRPC_META_*` variable. These
    belong in `temporal.toml`, which the worker cannot read unless it is listed.
-7. `bubblewrap`: the worker sees only its own processes, and is killed when the proxy
-   dies for whatever reason.
 
-### 2.5 Workers on Modal
+### 2.6 `type = "bubblewrap"`
 
-With `type = "modal"` the workers run in a sandbox on [Modal](https://modal.com),
-which is a virtual machine there. It needs `lifecycle = "per-task"`.
+Uses the `bwrap` program on Linux, which has to be installed and needs permission
+to create user namespaces.
 
-| Setting        | Default                            | Meaning                                                                                         |
-| -------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `type`         | required                           | `"modal"`.                                                                                      |
-| `image`        | required                           | A public image such as `"docker.io/acme/worker:1"`, or the ID of an image on Modal (`"im-..."`). |
-| `app`          | `"temporal-secure-activity-proxy"` | Modal app the sandboxes belong to. Created if it does not exist.                                |
-| `region`       | none                               | Modal region, such as `"us-east"`. Without it Modal picks one.                                  |
-| `cpu`          | `1.0`                              | Physical cores, for all workers in the sandbox together.                                        |
-| `memory_mib`   | `1024`                             | Memory, for all workers in the sandbox together.                                                |
-| `idle_timeout` | `"60s"`                            | Time without a worker after which Modal ends the sandbox. At least `"10s"`.                     |
-| `lifetime`     | `"1h"`                             | Time after which Modal ends the sandbox in any case. At most `"24h"`.                           |
-| `network`      | `false`                            | Whether the workers can use the network.                                                        |
+| Setting   | Default  | Meaning                                                          |
+| --------- | -------- | ---------------------------------------------------------------- |
+| `type`    | required | `"bubblewrap"`.                                                  |
+| `read`    | `[]`     | Files and directories the worker can read and run programs from. |
+| `write`   | `[]`     | Files and directories the worker can also change.                |
+| `network` | `false`  | Whether the worker can use the network, local services included. |
+
+1. Besides the listed paths a worker can read only the programs and libraries of
+   the operating system. Everything else has to be listed, such as the worker's own
+   code and a Python that is not part of the system.
+2. Each worker gets an empty private directory. It is the worker's working
+   directory, and `HOME` and `TMPDIR` point to it. It is deleted when the worker
+   is gone.
+3. Paths must be absolute and must exist. `/` is refused. The program in
+   `command` must be an absolute path or a name to find in `PATH`, and paths among
+   its arguments must be absolute.
+4. A worker cannot signal or debug the proxy or other processes. With `network`
+   on, it still cannot reach Unix sockets by their path.
+5. The worker sees only its own processes, and is killed when the proxy dies for
+   whatever reason.
+
+### 2.7 `type = "modal"`
+
+Uses a virtual machine on [Modal](https://modal.com), which Modal calls a sandbox.
+It needs `lifecycle = "per-task"`. With `"pool"`, also when that is only the
+default, the proxy exits with an error at startup: pool workers run all the time, so
+the sandbox would never be idle and Modal would never end it.
+
+| Setting        | Default  | Meaning                                                                                          |
+| -------------- | -------- | ------------------------------------------------------------------------------------------------ |
+| `type`         | required | `"modal"`.                                                                                       |
+| `image`        | required | A public image such as `"docker.io/acme/worker:1"`, or the ID of an image on Modal (`"im-..."`). |
+| `app`          | required | Modal app the sandboxes belong to. Created if it does not exist.                                 |
+| `region`       | none     | Modal region, such as `"us-east"`. Without it Modal picks one.                                   |
+| `cpu`          | `1.0`    | Physical cores, for all workers in the sandbox together.                                         |
+| `memory_mib`   | `1024`   | Memory, for all workers in the sandbox together.                                                 |
+| `idle_timeout` | `"60s"`  | Time without a worker after which Modal ends the sandbox. At least `"10s"`.                      |
+| `lifetime`     | `"1h"`   | Time after which Modal ends the sandbox in any case. At most `"24h"`.                            |
+| `network`      | `false`  | Whether the workers can use the network.                                                         |
 
 1. The Modal token comes from `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` or from
    `~/.modal.toml`. Naming a `MODAL_*` variable in `pass_env` is an error.
@@ -178,11 +212,13 @@ which is a virtual machine there. It needs `lifecycle = "per-task"`.
 6. If the current sandbox is gone or does not respond, the worker is started in a
    new one, within the same `startup_timeout`. Workers that were in a lost sandbox
    are lost (6).
-7. Killing a worker kills its process group and leaves the other workers alone. If
-   that does not work within 10s, the proxy ends the sandbox and so every worker
-   in it.
-8. Modal ends every worker shortly after its task's deadline and `shutdown_grace`
-   have passed, even if the proxy is gone by then. The sandbox is idle after that.
+7. When the proxy has to kill a worker (2.1, 2.3, 5, 7), it runs `kill` in the
+   sandbox for that worker's process group. The other workers go on. If the worker
+   is not gone within 10s, the proxy has Modal end the sandbox, and with it every
+   worker in it.
+8. Modal itself also ends each worker, shortly after its task's deadline and
+   `shutdown_grace` have passed. That matters when the proxy has crashed and cannot
+   kill it. The sandbox is idle after that.
 9. The proxy starts a sandbox and runs a command in it at startup. If that does not
    work, it exits with an error. The first start with an image takes longer, because
    Modal fetches the image.
@@ -273,7 +309,7 @@ A second signal makes the proxy exit at once with status 130.
 
 ## 8. Not covered yet
 
-- **TODO: tasks on Modal are not kept apart.** They share one sandbox (2.5) and run
+- **TODO: tasks on Modal are not kept apart.** They share one sandbox (2.7) and run
   as the same user. A task can read and change files that another left or is using,
   stop its process, read its memory, and use up the CPU, memory and disk space they
   share. Something it leaves running outside its process group stays until the
@@ -289,7 +325,7 @@ A second signal makes the proxy exit at once with status 130.
   to services on the same machine and to the Temporal server. On Linux that
   includes abstract Unix sockets, which have a name but no path.
 - **macOS:** the sandbox is for development. Apple has deprecated `sandbox-exec`.
-  A worker can read the environment of the user's other programs (2.4). A process
+  A worker can read the environment of the user's other programs (2.5). A process
   that leaves the worker's process group outlives it, though it stays in the
   sandbox.
 - **Linux kernel:** system calls are not filtered, so a kernel bug can be a way
@@ -297,7 +333,7 @@ A second signal makes the proxy exit at once with status 130.
 - **Orphans:** if the proxy crashes, gets SIGKILL or a second signal, it does not
   kill its workers, except in the Linux sandbox. Their stdin closes, which makes a
   well-behaved worker exit. On Modal it stays open, and they run until their time
-  limit (2.5).
+  limit (2.7).
 - **Modal client:** Modal has no official client for Rust. The proxy uses
   `terse-modal`, a port of Modal's Go client that also presents itself to Modal as
   that client.

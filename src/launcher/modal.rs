@@ -1,9 +1,13 @@
 //! Runs workers in a sandbox on Modal, a service that runs containers and virtual machines.
 //!
-//! The launcher keeps one sandbox and starts each worker as a command in it. There is a command
-//! only while there is a task, so Modal's own idle timeout ends the sandbox some time after the
-//! last task, and the next task gets a new one. That also cleans up after a proxy that is gone:
-//! every command has a time limit, and once they have all ended the sandbox is idle.
+//! The launcher keeps one sandbox and starts each worker as a command in it. With a worker for
+//! each task there is a command only while there is a task, so Modal's own idle timeout ends the
+//! sandbox some time after the last task, and the next task gets a new one. That also cleans up
+//! after a proxy that is gone: every command has a time limit, and once they have all ended the
+//! sandbox is idle.
+//!
+//! Workers of a pool keep the sandbox from being idle. They are replaced before its lifetime is
+//! over, and the first of the new ones gets a new sandbox.
 //!
 //! TODO: the workers of one sandbox are not kept apart. They run as the same user and share files
 //! and processes, so one task can read, change or stop another. See section 8 of the spec.
@@ -57,6 +61,9 @@ const FIRST_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Time to create a sandbox, without waiting for it to be up.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_LIMIT: Duration = Duration::from_secs(60);
+/// A worker without a time limit is not started in a sandbox that would leave it less time than
+/// this, and the time it takes to replace it.
+const MIN_POOLED_TIME: Duration = Duration::from_secs(60);
 /// Time to kill one worker before the whole sandbox is ended.
 const KILL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time to read what a killed worker still wrote. Modal may have kept too much to read it all.
@@ -79,6 +86,8 @@ struct Shared {
     image: Image,
     env: HashMap<String, String>,
     config: ModalConfig,
+    /// Time it takes to replace a worker.
+    replace_time: Duration,
     /// The sandbox for the next worker. Locked while one is created, so that tasks that arrive
     /// together share it.
     current: AsyncMutex<Option<Current>>,
@@ -87,7 +96,11 @@ struct Shared {
 impl ModalLauncher {
     /// Signs in to Modal and runs a command in a first sandbox, to find out now whether everything
     /// is in place. Tasks that arrive soon use the same sandbox.
-    pub async fn connect(program: Program, config: ModalConfig) -> anyhow::Result<Self> {
+    pub async fn connect(
+        program: Program,
+        config: ModalConfig,
+        replace_time: Duration,
+    ) -> anyhow::Result<Self> {
         let env = program
             .env
             .into_iter()
@@ -123,6 +136,7 @@ impl ModalLauncher {
             image,
             env,
             config,
+            replace_time,
             current: AsyncMutex::default(),
         };
         let shared = Arc::new(shared);
@@ -155,8 +169,8 @@ impl Shared {
         command: Vec<String>,
         limit: Option<Duration>,
     ) -> anyhow::Result<Launched> {
-        let limit = limit.unwrap_or(self.config.lifetime);
-        let mut lease = self.lease(limit).await?;
+        let needed = limit.unwrap_or(self.replace_time + MIN_POOLED_TIME);
+        let mut lease = self.lease(needed).await?;
         let reused = lease.usage().used;
         let process = match self.exec(&lease, &command, limit).await {
             Ok(process) => process,
@@ -164,7 +178,7 @@ impl Shared {
             Err(e) if reused => {
                 info!(sandbox = lease.sandbox.id(), error = %format!("{e:#}"), "Replacing the Modal sandbox");
                 self.abandon(&lease).await;
-                lease = self.lease(limit).await?;
+                lease = self.lease(needed).await?;
                 match self.exec(&lease, &command, limit).await {
                     Ok(process) => process,
                     Err(e) => {
@@ -179,6 +193,7 @@ impl Shared {
             }
         };
         lease.usage().used = true;
+        let ends_at = Some(lease.ends_at);
         let id = process.exec_id().to_string();
         debug!(
             id,
@@ -208,18 +223,19 @@ impl Shared {
             input: Box::new(input),
             output: Box::new(output),
             worker: Box::new(worker),
+            ends_at,
         })
     }
 
-    /// A sandbox that lasts long enough for a worker with this time limit.
-    async fn lease(&self, limit: Duration) -> anyhow::Result<Lease> {
+    /// A sandbox that lasts at least this long.
+    async fn lease(&self, needed: Duration) -> anyhow::Result<Lease> {
+        let config = &self.config;
         let mut current = self.current.lock().await;
         if let Some(current) = current.as_ref()
-            && current.usable(limit, &self.config)
+            && current.usable(needed, config)
         {
-            return Ok(Lease::new(current));
+            return Ok(Lease::new(current, config));
         }
-        let config = &self.config;
         let params = SandboxCreateParams {
             // Modal's own default command takes 30s to end after the idle timeout, this one none.
             command: ["sleep", "infinity"].map(String::from).to_vec(),
@@ -248,7 +264,7 @@ impl Shared {
             started,
             usage: Arc::default(),
         };
-        let lease = Lease::new(&new);
+        let lease = Lease::new(&new, config);
         *current = Some(new);
         Ok(lease)
     }
@@ -276,12 +292,13 @@ impl Shared {
         &self,
         lease: &Lease,
         command: &[String],
-        limit: Duration,
+        limit: Option<Duration>,
     ) -> anyhow::Result<ContainerProcess> {
         let command = ["sh", "-c", RUN_WORKER, "worker"]
             .map(String::from)
             .into_iter()
             .chain(command.iter().cloned());
+        let limit = limit.unwrap_or_else(|| lease.ends_at.duration_since(Instant::now()));
         let params = ExecParams {
             env: self.env.clone(),
             timeout: Some(whole_seconds(limit)),
@@ -348,11 +365,11 @@ struct Current {
 }
 
 impl Current {
-    fn usable(&self, limit: Duration, config: &ModalConfig) -> bool {
+    fn usable(&self, needed: Duration, config: &ModalConfig) -> bool {
         usable(
             self.started.elapsed(),
             lock(&self.usage).idle_for(),
-            limit,
+            needed,
             config,
         )
     }
@@ -360,8 +377,8 @@ impl Current {
 
 /// Whether a sandbox still runs, as far as its timeouts tell, and lasts as long as the worker may
 /// need. A worker that may need more than a whole lifetime gets a new one.
-fn usable(age: Duration, idle: Duration, limit: Duration, config: &ModalConfig) -> bool {
-    age + limit <= config.lifetime && idle + IDLE_MARGIN < config.idle_timeout
+fn usable(age: Duration, idle: Duration, needed: Duration, config: &ModalConfig) -> bool {
+    age + needed <= config.lifetime && idle + IDLE_MARGIN < config.idle_timeout
 }
 
 /// What has run and runs in a sandbox.
@@ -397,14 +414,17 @@ impl Usage {
 struct Lease {
     sandbox: Sandbox,
     usage: Arc<Mutex<Usage>>,
+    /// When Modal ends the sandbox at the latest.
+    ends_at: Instant,
 }
 
 impl Lease {
-    fn new(current: &Current) -> Self {
+    fn new(current: &Current, config: &ModalConfig) -> Self {
         lock(&current.usage).workers += 1;
         Self {
             sandbox: current.sandbox.clone(),
             usage: current.usage.clone(),
+            ends_at: current.started + config.lifetime,
         }
     }
 
@@ -623,7 +643,9 @@ mod tests {
             command: ["bash", "-c", script].map(String::from).to_vec(),
             env: vec![("PASSED".to_string(), "a value".into())],
         };
-        ModalLauncher::connect(program, config()).await.unwrap()
+        ModalLauncher::connect(program, config(), Duration::from_secs(30))
+            .await
+            .unwrap()
     }
 
     async fn launch(launcher: &ModalLauncher) -> Launched {
@@ -740,5 +762,31 @@ mod tests {
         soon(next.worker.kill()).await.unwrap();
         let end = soon(lost.worker.wait()).await;
         assert!(!end.is_ok_and(|status| status.success()));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Modal"]
+    async fn workers_without_a_limit_share_a_sandbox_that_does_not_end_soon() {
+        let launcher = connect("echo $MODAL_SANDBOX_ID; sleep 600").await;
+        let mut first = launcher.launch(None).await.unwrap();
+        let mut second = launcher.launch(None).await.unwrap();
+        let sandbox = line(&mut first).await;
+        assert_eq!(line(&mut second).await, sandbox);
+        assert_eq!(first.ends_at, second.ends_at);
+        assert!(first.ends_at.unwrap() > Instant::now() + config().lifetime / 2);
+        // As if most of the lifetime was over.
+        launcher
+            .shared
+            .current
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .started -= config().lifetime * 9 / 10;
+        let mut third = launcher.launch(None).await.unwrap();
+        assert_ne!(line(&mut third).await, sandbox);
+        for mut worker in [first.worker, second.worker, third.worker] {
+            soon(worker.kill()).await.unwrap();
+        }
     }
 }

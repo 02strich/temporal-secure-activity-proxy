@@ -23,13 +23,28 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
     task::JoinSet,
-    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at},
+    time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 /// The stdio protocol version this host speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Time to kill a worker that does not exit when it is replaced, before it ends anyway.
+const RETIRE_MARGIN: Duration = Duration::from_secs(10);
+/// Time for a new worker to open its polls before the one it replaces stops getting tasks. Without
+/// an open worker poll, the proxy would have to give back what its server polls return.
+const HANDOVER_TIME: Duration = Duration::from_secs(1);
+
+/// How a pool worker that cannot run for much longer is replaced without a gap.
+#[derive(Clone, Default)]
+pub struct Handover {
+    /// Set when it is time to start the next worker.
+    pub due: CancellationToken,
+    /// Set when the next worker is ready.
+    successor_ready: CancellationToken,
+}
 
 /// Everything a session needs that outlives one worker process.
 pub struct Ctx {
@@ -75,15 +90,18 @@ pub enum End {
 
 type CallResult = Result<reply::Result, Status>;
 
-/// Runs a pool worker, which gets tasks as the dispatcher has them until it exits.
-pub async fn run_pooled(ctx: &Ctx) -> End {
+/// Runs a pool worker, which gets tasks as the dispatcher has them until it exits. It may take over
+/// from a `predecessor`.
+pub async fn run_pooled(ctx: &Ctx, handover: Handover, predecessor: Option<Handover>) -> End {
     let limit = StartLimit {
         ready_by: Instant::now() + ctx.config.startup_timeout,
         // It has no task yet, so there is no reason to wait for it.
         grace: Duration::ZERO,
     };
     match start(ctx, &limit, None).await {
-        Ok((session, id)) => {
+        Ok((mut session, id)) => {
+            session.handover = handover;
+            session.predecessor = predecessor;
             let span = info_span!("worker", id);
             session.run(limit).instrument(span).await
         }
@@ -165,6 +183,7 @@ async fn start<'a>(
         input,
         output,
         worker,
+        ends_at,
     } = match limit.apply(ctx, ctx.launcher.launch(run_limit)).await {
         Ok(Ok(launched)) => launched,
         Ok(Err(e)) => return Err(End::Lost(format!("{e:#}"))),
@@ -194,6 +213,13 @@ async fn start<'a>(
         calls: JoinSet::new(),
         reports: JoinSet::new(),
         told_to_exit: false,
+        // A worker with a task was started where it has enough time for that.
+        retire_at: ends_at
+            .filter(|_| run_limit.is_none())
+            .map(|end| end - ctx.config.shutdown_grace - RETIRE_MARGIN),
+        retiring: false,
+        handover: Handover::default(),
+        predecessor: None,
         drain_deadline: None,
     };
     Ok((session, id))
@@ -225,6 +251,12 @@ struct Session<'a> {
     /// Failures the host reports itself for tasks of a lost worker.
     reports: JoinSet<()>,
     told_to_exit: bool,
+    /// When the worker has to stop getting tasks, because it cannot run for much longer. That
+    /// happens earlier if another worker is ready to take over.
+    retire_at: Option<Instant>,
+    retiring: bool,
+    handover: Handover,
+    predecessor: Option<Handover>,
     drain_deadline: Option<Instant>,
 }
 
@@ -239,7 +271,17 @@ impl Session<'_> {
         if let Err(end) = self.handshake(limit).await {
             return end;
         }
+        if let Some(predecessor) = &self.predecessor {
+            predecessor.successor_ready.cancel();
+        }
         let ctx = self.ctx;
+        let handover = self.handover.clone();
+        let handover_at = self.retire_at.map(|at| at - ctx.config.startup_timeout);
+        let taken_over = async {
+            handover.successor_ready.cancelled().await;
+            sleep(HANDOVER_TIME).await;
+        };
+        tokio::pin!(taken_over);
         let mut tick = interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -289,6 +331,20 @@ impl Session<'_> {
                     if self.assignment.is_none() {
                         self.finish_polls();
                     }
+                }
+                _ = sleep_until(handover_at.unwrap_or_else(Instant::now)),
+                    if handover_at.is_some() && !handover.due.is_cancelled() =>
+                {
+                    info!("Starting another worker, because the place this one runs in ends soon");
+                    handover.due.cancel();
+                }
+                _ = &mut taken_over, if !self.retiring && self.drain_deadline.is_none() => {
+                    self.retire();
+                }
+                _ = sleep_until(self.retire_at.unwrap_or_else(Instant::now)),
+                    if self.retire_at.is_some() && self.drain_deadline.is_none() =>
+                {
+                    self.retire();
                 }
                 _ = sleep_until(self.drain_deadline.unwrap_or_else(Instant::now)),
                     if self.drain_deadline.is_some() =>
@@ -446,6 +502,9 @@ impl Session<'_> {
     }
 
     fn on_poll(&mut self, id: u64, kind: TaskKind) {
+        if self.retiring {
+            return; // As with every poll nobody has a task for, the worker drops it when it exits.
+        }
         match &mut self.assignment {
             None => self.ctx.dispatcher.wait_for_task(kind, id, &self.tasks_tx),
             // Every other poll of a worker with a single task stays open until it exits.
@@ -489,6 +548,14 @@ impl Session<'_> {
         info!("Finishing open server polls");
         let dispatcher = self.ctx.dispatcher.clone();
         self.closing.spawn(async move { dispatcher.close().await });
+    }
+
+    /// Gives this worker no more tasks and lets it finish those it has. Other workers go on.
+    fn retire(&mut self) {
+        self.retiring = true;
+        self.drain_deadline = Some(Instant::now() + self.ctx.config.shutdown_grace);
+        self.ctx.dispatcher.detach(&self.tasks_tx);
+        self.shut_down_worker();
     }
 
     fn shut_down_worker(&mut self) {

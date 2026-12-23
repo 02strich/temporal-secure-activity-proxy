@@ -11,6 +11,8 @@ use std::{
 
 /// Less would leave hardly any time to use a sandbox again.
 const MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Workers of a pool are replaced before the end of a sandbox, which should not be all the time.
+const MIN_POOL_TIME: Duration = Duration::from_secs(120);
 /// The longest a sandbox in the cloud can last.
 const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -103,8 +105,9 @@ pub struct ModalConfig {
 impl ModalConfig {
     fn check(&self, config: &Config) -> anyhow::Result<()> {
         ensure!(
-            config.lifecycle == Lifecycle::PerTask,
-            "sandbox: \"modal\" needs lifecycle = \"per-task\", because a sandbox with a worker in it is never idle"
+            config.lifecycle == Lifecycle::PerTask
+                || self.lifetime >= config.replace_time() + MIN_POOL_TIME,
+            "sandbox: with lifecycle = \"pool\", lifetime must be at least {MIN_POOL_TIME:?} longer than startup_timeout and shutdown_grace together"
         );
         for (name, value) in [("image", &self.image), ("app", &self.app)] {
             ensure!(
@@ -197,6 +200,11 @@ impl Config {
                 .map(String::from)
                 .to_vec(),
         }
+    }
+
+    /// Time for a new worker to start and the one it replaces to exit.
+    pub fn replace_time(&self) -> Duration {
+        self.startup_timeout + self.shutdown_grace
     }
 
     pub fn pool_size(&self) -> usize {
@@ -387,10 +395,15 @@ mod tests {
             panic!("not Modal");
         };
         assert_eq!((modal.cpu, modal.network), (2.0, false));
+        parse(REQUIRED_MODAL, "pool_size = 2").unwrap();
         for (sandbox, rest, want) in [
             ("app = \"workers\"", PER_TASK, "image"),
             ("image = \"python:3.13\"", PER_TASK, "app"),
-            (REQUIRED_MODAL, "", "per-task"),
+            (
+                &format!("{REQUIRED_MODAL}\nlifetime = \"140s\""),
+                "lifecycle = \"pool\"",
+                "shutdown_grace",
+            ),
             (&format!("{REQUIRED_MODAL}\nread = []"), PER_TASK, "read"),
             (
                 &format!("{REQUIRED_MODAL}\nidle_timeout = \"2s\""),

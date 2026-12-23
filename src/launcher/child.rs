@@ -41,6 +41,7 @@ pub fn spawn(
             child,
             _private_dir: private_dir,
         }),
+        ends_at: None,
     })
 }
 

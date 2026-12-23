@@ -106,21 +106,20 @@ The proxy's identity on every request to the server is
 
 ### 2.4 Sandbox
 
-A `[sandbox]` section in the config file confines every worker. Its `type` names
-one of these, and the other settings depend on it:
+A `[sandbox]` section in the config file confines every worker, in both
+lifecycles. Its `type` names one of these, and the other settings depend on it:
 
-| `type`           | Workers run                   | `lifecycle`            | Section |
-| ---------------- | ----------------------------- | ---------------------- | ------- |
-| `"sandbox-exec"` | on the proxy's machine, macOS | `"pool"`, `"per-task"` | 2.5     |
-| `"bubblewrap"`   | on the proxy's machine, Linux | `"pool"`, `"per-task"` | 2.6     |
-| `"modal"`        | in the cloud, on Modal        | `"per-task"`           | 2.7     |
+| `type`           | Workers run                   | Section |
+| ---------------- | ----------------------------- | ------- |
+| `"sandbox-exec"` | on the proxy's machine, macOS | 2.5     |
+| `"bubblewrap"`   | on the proxy's machine, Linux | 2.6     |
+| `"modal"`        | in the cloud, on Modal        | 2.7     |
 
 1. The proxy uses the type the config file names and never picks one by operating
    system. Without the section it runs workers unconfined, on every system.
 2. The proxy tries the sandbox once at startup. If it does not work, for example
    because it belongs to another operating system, the proxy exits with an error. It
    never falls back to another sandbox or to none.
-3. A `lifecycle` that the type does not support is an error at startup.
 
 ### 2.5 `type = "sandbox-exec"`
 
@@ -179,9 +178,7 @@ to create user namespaces.
 ### 2.7 `type = "modal"`
 
 Uses a virtual machine on [Modal](https://modal.com), which Modal calls a sandbox.
-It needs `lifecycle = "per-task"`. With `"pool"`, also when that is only the
-default, the proxy exits with an error at startup: pool workers run all the time, so
-the sandbox would never be idle and Modal would never end it.
+All workers of a proxy share it.
 
 | Setting        | Default  | Meaning                                                                                          |
 | -------------- | -------- | ------------------------------------------------------------------------------------------------ |
@@ -200,31 +197,41 @@ the sandbox would never be idle and Modal would never end it.
 2. The image holds the worker program and everything it needs, plus `sh` and
    `setsid`. `command` is run in the image. Nothing is copied from the proxy's
    machine.
-3. The proxy keeps one sandbox and starts a process in it for each task. All tasks
-   share the sandbox, see section 8.
-4. Nothing runs in the sandbox while there is no task, so Modal ends it
-   `idle_timeout` after the last worker is gone. The next task gets a new one.
-5. A task also gets a new sandbox if the current one could reach its `lifetime`
-   before the task's deadline (5) and `shutdown_grace` have passed. The earlier one
-   goes on until its workers are done. A task that may take longer than a whole
-   `lifetime` always gets a new one, and is lost if it is still running at the end
-   of that.
-6. If the current sandbox is gone or does not respond, the worker is started in a
+3. The proxy keeps one sandbox and starts every worker in it as a process of its
+   own. All tasks share the sandbox, see section 8.
+4. Modal ends the sandbox when it had no worker for `idle_timeout`. With
+   `lifecycle = "per-task"` that happens when there are no tasks, and the next task
+   gets a new sandbox. With `"pool"` there is always a worker, so the sandbox runs,
+   and costs money, as long as the proxy does.
+5. `"per-task"`: a task gets a new sandbox if the current one could reach its
+   `lifetime` before the task's deadline (5) and `shutdown_grace` have passed. The
+   earlier one goes on until its workers are done. A task that may take longer than
+   a whole `lifetime` always gets a new one, and is lost if it is still running at
+   the end of that.
+6. `"pool"`: the proxy moves the workers to a new sandbox before the current one
+   reaches its `lifetime`. It starts the new workers first, `startup_timeout`,
+   `shutdown_grace` and 10s ahead. Once a new worker is ready, the one it replaces
+   gets no more tasks and has `shutdown_grace` to finish those it has. Then it is
+   killed, and unfinished tasks are lost (6). `lifetime` must be at least 120s longer
+   than `startup_timeout` and `shutdown_grace` together.
+7. If the current sandbox is gone or does not respond, the worker is started in a
    new one, within the same `startup_timeout`. Workers that were in a lost sandbox
    are lost (6).
-7. When the proxy has to kill a worker (2.1, 2.3, 5, 7), it runs `kill` in the
+8. When the proxy has to kill a worker (2.1, 2.3, 5, 7), it runs `kill` in the
    sandbox for that worker's process group. The other workers go on. If the worker
    is not gone within 10s, the proxy has Modal end the sandbox, and with it every
    worker in it.
-8. Modal itself also ends each worker, shortly after its task's deadline and
-   `shutdown_grace` have passed. That matters when the proxy has crashed and cannot
-   kill it. The sandbox is idle after that.
-9. The proxy starts a sandbox and runs a command in it at startup. If that does not
-   work, it exits with an error. The first start with an image takes longer, because
-   Modal fetches the image.
-10. Each proxy has a sandbox of its own. A proxy that exits leaves it to its idle
+9. Modal itself also ends each worker at a time limit, which matters when the proxy
+   has crashed and cannot kill it. For `"per-task"` that is shortly after the task's
+   deadline and `shutdown_grace` have passed, and the sandbox is idle after that.
+   For `"pool"` it is the end of the sandbox's `lifetime`, so after a crash the
+   sandbox can run on for that long.
+10. The proxy starts a sandbox and runs a command in it at startup. If that does not
+    work, it exits with an error. The first start with an image takes longer, because
+    Modal fetches the image.
+11. Each proxy has a sandbox of its own. A proxy that exits leaves it to its idle
     timeout.
-11. The proxy connects to `api.modal.com` and `*.w.modal.host` directly. It does not
+12. The proxy connects to `api.modal.com` and `*.w.modal.host` directly. It does not
     use an HTTP proxy.
 
 ## 3. Polling and dispatch

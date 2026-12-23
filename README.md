@@ -132,9 +132,8 @@ network = false
 
 ### `modal`
 
-The worker can use only what is in its image, and not the network. It runs in one
-sandbox on Modal that all tasks share, each task in a process of its own. This needs
-`lifecycle = "per-task"`:
+The workers can use only what is in their image, and not the network. All of them
+share one sandbox on Modal:
 
 ```toml
 task_queue = "untrusted"
@@ -150,8 +149,12 @@ network = false
 
 Set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` for the proxy. The image needs the
 worker, `sh` and `setsid`. No environment variables are passed unless `pass_env`
-names them. When there has been no task for `idle_timeout`, Modal ends the sandbox,
-and the next task starts a new one.
+names them.
+
+With `lifecycle = "per-task"`, Modal ends the sandbox when there has been no task for
+`idle_timeout`, and the next task starts a new one. With `"pool"`, no task waits for
+a worker to start, but the sandbox runs and costs money as long as the proxy does.
+Once per `lifetime` the proxy moves the workers to a new sandbox.
 
 **Tasks on Modal are not kept apart yet.** They share the sandbox's files and
 processes, so do not use this for tasks that must not see each other.

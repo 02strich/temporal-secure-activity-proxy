@@ -17,7 +17,10 @@ use sandbox_exec::SandboxExecLauncher;
 use std::{
     ffi::OsString, future::Future, io, pin::Pin, process::ExitStatus, sync::Arc, time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::Instant,
+};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -43,6 +46,9 @@ pub struct Launched {
     /// sandbox itself.
     pub output: Box<dyn AsyncRead + Send + Unpin>,
     pub worker: Box<dyn RunningWorker>,
+    /// When the worker ends whatever it is doing, because the place it runs in does. The caller
+    /// replaces a worker without a `limit` in time.
+    pub ends_at: Option<Instant>,
 }
 
 /// A worker that may still be running. Dropping it kills the worker.
@@ -76,7 +82,7 @@ pub async fn from_config(config: &Config) -> anyhow::Result<Arc<dyn Launcher>> {
     };
     if let Some(SandboxConfig::Modal(modal)) = &config.sandbox {
         return Ok(Arc::new(
-            ModalLauncher::connect(worker, modal.clone()).await?,
+            ModalLauncher::connect(worker, modal.clone(), config.replace_time()).await?,
         ));
     }
     if config.sandbox.is_some() {

@@ -132,8 +132,8 @@ network = false
 
 ### `modal`
 
-The workers can use only what is in their image, and not the network. All of them
-share one sandbox on Modal:
+The worker can use only what is in its image, and not the network. Each worker gets a
+sandbox of its own on Modal, and with `lifecycle = "per-task"` so does each task:
 
 ```toml
 task_queue = "untrusted"
@@ -151,13 +151,9 @@ Set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` for the proxy. The image needs the
 worker, `sh` and `setsid`. No environment variables are passed unless `pass_env`
 names them.
 
-With `lifecycle = "per-task"`, Modal ends the sandbox when there has been no task for
-`idle_timeout`, and the next task starts a new one. With `"pool"`, no task waits for
-a worker to start, but the sandbox runs and costs money as long as the proxy does.
-Once per `lifetime` the proxy moves the workers to a new sandbox.
-
-**Tasks on Modal are not kept apart yet.** They share the sandbox's files and
-processes, so do not use this for tasks that must not see each other.
+A sandbox and its worker take 2 to 3 seconds to start. With `"per-task"`, every task waits for that,
+and it counts against the task's timeouts. With `"pool"`, tasks don't wait, but the
+sandboxes run and cost money as long as the proxy does.
 
 `cargo test -- --ignored` runs the tests that need a Modal account.
 

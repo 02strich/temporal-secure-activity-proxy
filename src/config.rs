@@ -9,13 +9,8 @@ use std::{
     time::Duration,
 };
 
-/// Less would leave hardly any time to use a sandbox again.
-const MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Workers of a pool are replaced before the end of a sandbox, which should not be all the time.
 const MIN_POOL_TIME: Duration = Duration::from_secs(120);
-/// The longest a sandbox in the cloud can last.
-const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// How long a worker process lives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -76,7 +71,7 @@ impl LocalSandbox {
     }
 }
 
-/// The sandbox on Modal that the workers share.
+/// The sandboxes on Modal, one for each worker.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModalConfig {
@@ -86,28 +81,41 @@ pub struct ModalConfig {
     pub app: String,
     /// Where to run. Without it Modal picks a region.
     pub region: Option<String>,
-    /// Physical cores for all workers together.
+    /// Physical cores for each worker.
     #[serde(default = "default_modal_cpu")]
     pub cpu: f64,
-    /// Memory for all workers together.
+    /// Memory for each worker.
     #[serde(default = "default_modal_memory_mib")]
     pub memory_mib: u32,
-    /// Time without a worker after which Modal ends the sandbox.
-    #[serde(default = "one_minute", deserialize_with = "duration")]
-    pub idle_timeout: Duration,
-    /// Time after which Modal ends the sandbox in any case.
-    #[serde(default = "one_hour", deserialize_with = "duration")]
-    pub lifetime: Duration,
+    /// How long the sandbox of a worker in a pool lasts. The worker is replaced before that. Only
+    /// for [Lifecycle::Pool].
+    #[serde(default, deserialize_with = "some_duration")]
+    pub lifetime: Option<Duration>,
     #[serde(default)]
     pub network: bool,
 }
 
 impl ModalConfig {
+    /// Modal lets no sandbox last longer.
+    pub const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+    pub fn lifetime(&self) -> Duration {
+        self.lifetime.unwrap_or(Duration::from_secs(60 * 60))
+    }
+
     fn check(&self, config: &Config) -> anyhow::Result<()> {
         ensure!(
+            config.lifecycle == Lifecycle::Pool || self.lifetime.is_none(),
+            "sandbox: lifetime only applies to lifecycle = \"pool\""
+        );
+        ensure!(
             config.lifecycle == Lifecycle::PerTask
-                || self.lifetime >= config.replace_time() + MIN_POOL_TIME,
-            "sandbox: with lifecycle = \"pool\", lifetime must be at least {MIN_POOL_TIME:?} longer than startup_timeout and shutdown_grace together"
+                || self.lifetime() >= config.replace_time() + MIN_POOL_TIME,
+            "sandbox: lifetime must be at least {MIN_POOL_TIME:?} longer than startup_timeout and shutdown_grace together"
+        );
+        ensure!(
+            self.lifetime() <= Self::MAX_LIFETIME && self.lifetime().subsec_nanos() == 0,
+            "sandbox: lifetime must be in whole seconds and at most 24h"
         );
         for (name, value) in [("image", &self.image), ("app", &self.app)] {
             ensure!(
@@ -115,23 +123,6 @@ impl ModalConfig {
                 "sandbox: {name} must not be empty"
             );
         }
-        for (name, value) in [
-            ("idle_timeout", self.idle_timeout),
-            ("lifetime", self.lifetime),
-        ] {
-            ensure!(
-                value.subsec_nanos() == 0,
-                "sandbox: {name} must be in whole seconds"
-            );
-        }
-        ensure!(
-            self.idle_timeout >= MIN_IDLE_TIMEOUT,
-            "sandbox: idle_timeout must be at least {MIN_IDLE_TIMEOUT:?}"
-        );
-        ensure!(
-            self.idle_timeout <= self.lifetime && self.lifetime <= MAX_LIFETIME,
-            "sandbox: lifetime must be between idle_timeout and 24h"
-        );
         ensure!(
             self.cpu.is_finite() && self.cpu > 0.0 && self.memory_mib > 0,
             "sandbox: cpu and memory_mib must be more than 0"
@@ -304,14 +295,6 @@ fn default_modal_memory_mib() -> u32 {
     1024
 }
 
-fn one_minute() -> Duration {
-    Duration::from_secs(60)
-}
-
-fn one_hour() -> Duration {
-    Duration::from_secs(60 * 60)
-}
-
 fn five_seconds() -> Duration {
     Duration::from_secs(5)
 }
@@ -324,6 +307,10 @@ fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
     let s = String::deserialize(d)?;
     parse_nexus_duration(&s)
         .ok_or_else(|| D::Error::custom(format!("invalid duration {s:?}, use e.g. 500ms, 5s, 2m")))
+}
+
+fn some_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    duration(d).map(Some)
 }
 
 #[cfg(test)]
@@ -405,20 +392,11 @@ mod tests {
                 "shutdown_grace",
             ),
             (&format!("{REQUIRED_MODAL}\nread = []"), PER_TASK, "read"),
+            (&format!("{REQUIRED_MODAL}\nlifetime = \"25h\""), "", "24h"),
             (
-                &format!("{REQUIRED_MODAL}\nidle_timeout = \"2s\""),
+                &format!("{REQUIRED_MODAL}\nlifetime = \"1h\""),
                 PER_TASK,
-                "idle_timeout",
-            ),
-            (
-                &format!("{REQUIRED_MODAL}\nidle_timeout = \"10500ms\""),
-                PER_TASK,
-                "whole seconds",
-            ),
-            (
-                &format!("{REQUIRED_MODAL}\nlifetime = \"30s\""),
-                PER_TASK,
-                "lifetime",
+                "pool",
             ),
             (&format!("{REQUIRED_MODAL}\ncpu = 0"), PER_TASK, "cpu"),
             (

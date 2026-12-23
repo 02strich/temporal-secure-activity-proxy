@@ -82,7 +82,7 @@ pub async fn from_config(config: &Config) -> anyhow::Result<Arc<dyn Launcher>> {
     };
     if let Some(SandboxConfig::Modal(modal)) = &config.sandbox {
         return Ok(Arc::new(
-            ModalLauncher::connect(worker, modal.clone(), config.replace_time()).await?,
+            ModalLauncher::connect(worker, modal.clone()).await?,
         ));
     }
     if config.sandbox.is_some() {

@@ -367,5 +367,5 @@ A second signal makes the proxy exit at once with status 130.
 - **Modal client:** Modal has no official client for Rust. The proxy uses
   `terse-modal`, a port of Modal's Go client that also presents itself to Modal as
   that client.
-- **OpenShell versions:** the proxy has its own copy of the part of OpenShell's API it
-  uses, from v0.1.14. It is tested with the Docker driver only.
+- **OpenShell versions:** the proxy uses OpenShell's Rust SDK v0.1.14. It is tested with
+  a gateway of that version and the Docker driver only.

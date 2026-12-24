@@ -15,7 +15,7 @@ tasks it was given, kills it when a task runs past its timeout, and restarts it.
 
 Needs `protoc`. The sdk-rust crates come from the `stdioworker` branch of
 `https://github.com/02strich/temporalio-sdk-rust.git`, which has the stdio
-protocol.
+protocol. OpenShell's SDK also comes from its Git repository.
 
 ```sh
 cargo build --release

@@ -14,6 +14,9 @@ temporalio-common = { git = "https://github.com/02strich/temporalio-sdk-rust.git
 # taken only after a look at what changed.
 terse-modal = "=0.1.0"
 
+# Not on crates.io. A tag, because the API changes with the weekly releases.
+openshell-sdk = { git = "https://github.com/ai-openshell/openshell.git", tag = "v0.1.14" }
+
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 prost = "0.14"
@@ -25,8 +28,7 @@ tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "process", 
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 toml = "1.1"
-tonic = { version = "0.14", features = ["tls-aws-lc", "tls-native-roots"] }
-tonic-prost = "0.14"
+tonic = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
@@ -34,6 +36,3 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 # The well-known types the generated Temporal protos use.
 prost-wkt-types = "0.7"
-
-[build-dependencies]
-tonic-prost-build = "0.14"

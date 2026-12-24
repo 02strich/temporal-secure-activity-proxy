@@ -9,13 +9,15 @@ use super::{
 };
 use crate::config::{Destination, OpenShellConfig};
 use anyhow::{Context, anyhow, bail, ensure};
-use proto::{
-    CreateSandboxRequest, DeleteSandboxRequest, ExecSandboxEvent, ExecSandboxInput,
-    ExecSandboxRequest, FilesystemPolicy, LandlockPolicy, NetworkBinary, NetworkEndpoint,
-    NetworkPolicyRule, NetworkTlsMode, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec,
-    SandboxTemplate, WatchSandboxRequest, WorkspaceSelector, exec_sandbox_event,
-    exec_sandbox_input, open_shell_client::OpenShellClient, sandbox_stream_event,
-    workspace_selector::Selection,
+use openshell_sdk::{
+    AuthConfig, ClientConfig, ClientIdentity, DeleteOptions, OpenShellClient, SdkError,
+    raw::proto::{
+        CreateSandboxRequest, ExecSandboxEvent, ExecSandboxInput, ExecSandboxRequest,
+        FilesystemPolicy, LandlockPolicy, NetworkBinary, NetworkEndpoint, NetworkPolicyRule,
+        NetworkTlsMode, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec, SandboxTemplate,
+        WatchSandboxRequest, WorkspaceSelector, exec_sandbox_event, exec_sandbox_input,
+        sandbox_stream_event, workspace_selector,
+    },
 };
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -24,19 +26,9 @@ use tokio::{
 };
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
-use tonic::{
-    Request, Status, Streaming,
-    metadata::{Ascii, MetadataValue},
-    service::{Interceptor, interceptor::InterceptedService},
-    transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity},
-};
+use tonic::{Status, Streaming};
 use tracing::{debug, warn};
 use uuid::Uuid;
-
-/// The part of the gateway's API that is used here.
-mod proto {
-    tonic::include_proto!("openshell.v1");
-}
 
 /// Set for the proxy to sign in with a token.
 const TOKEN_VAR: &str = "OPENSHELL_TOKEN";
@@ -63,8 +55,6 @@ exit $code
 /// Input is sent to the gateway in messages of at most this size.
 const CHUNK: usize = 256 * 1024;
 
-type Client = OpenShellClient<InterceptedService<Channel, SignIn>>;
-
 pub struct OpenShellLauncher {
     command: Vec<String>,
     gateway: Arc<Gateway>,
@@ -72,49 +62,22 @@ pub struct OpenShellLauncher {
 
 /// What it takes to create a sandbox.
 struct Gateway {
-    client: Client,
+    client: OpenShellClient,
     env: HashMap<String, String>,
     config: OpenShellConfig,
-}
-
-/// Adds the token, if there is one, to every request.
-#[derive(Clone)]
-struct SignIn(Option<MetadataValue<Ascii>>);
-
-impl Interceptor for SignIn {
-    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
-        if let Some(token) = &self.0 {
-            request
-                .metadata_mut()
-                .insert("authorization", token.clone());
-        }
-        Ok(request)
-    }
 }
 
 impl OpenShellLauncher {
     /// Connects to the gateway and runs a command in a sandbox, to find out now whether everything
     /// is in place.
     pub async fn connect(program: Program, config: OpenShellConfig) -> anyhow::Result<Self> {
-        let token = match std::env::var(TOKEN_VAR) {
-            Ok(token) => {
-                ensure!(
-                    config.gateway.starts_with("https://"),
-                    "{TOKEN_VAR} is set, but would go unencrypted to {}",
-                    config.gateway
-                );
-                let mut value = MetadataValue::try_from(format!("Bearer {token}"))
-                    .with_context(|| format!("{TOKEN_VAR} is not a token"))?;
-                value.set_sensitive(true);
-                Some(value)
-            }
-            Err(_) => None,
-        };
-        let channel = endpoint(&config)?.connect().await.with_context(|| {
-            format!("no connection to the OpenShell gateway {}", config.gateway)
-        })?;
+        let client = OpenShellClient::connect(client_config(&config)?)
+            .await
+            .with_context(|| {
+                format!("no connection to the OpenShell gateway {}", config.gateway)
+            })?;
         let gateway = Arc::new(Gateway {
-            client: OpenShellClient::with_interceptor(channel, SignIn(token)),
+            client,
             env: remote::env(&program)?,
             config,
         });
@@ -134,29 +97,26 @@ impl OpenShellLauncher {
     }
 }
 
-/// How to reach the gateway.
-fn endpoint(config: &OpenShellConfig) -> anyhow::Result<Endpoint> {
-    let mut endpoint = Endpoint::from_shared(config.gateway.clone())
-        .context("sandbox: gateway")?
-        .connect_timeout(Duration::from_secs(10))
-        // Notices a connection that is gone while a worker has nothing to do.
-        .http2_keep_alive_interval(Duration::from_secs(10))
-        .keep_alive_while_idle(true);
-    if config.gateway.starts_with("https://") {
-        let mut tls = ClientTlsConfig::new();
-        if let Some(dir) = &config.tls_dir {
-            tls = tls.ca_certificate(Certificate::from_pem(read(&dir.join("ca.crt"))?));
-            let certificate = dir.join("tls.crt");
-            if certificate.exists() {
-                let key = read(&dir.join("tls.key"))?;
-                tls = tls.identity(Identity::from_pem(read(&certificate)?, key));
-            }
-        } else {
-            tls = tls.with_native_roots();
+/// How to reach the gateway and sign in to it.
+fn client_config(config: &OpenShellConfig) -> anyhow::Result<ClientConfig> {
+    let mut client = ClientConfig::new(&config.gateway);
+    if let Some(dir) = &config.tls_dir {
+        client.ca_cert = Some(read(&dir.join("ca.crt"))?);
+        let certificate = dir.join("tls.crt");
+        if certificate.exists() {
+            let key = read(&dir.join("tls.key"))?;
+            client.client_identity = Some(ClientIdentity::new(read(&certificate)?, key));
         }
-        endpoint = endpoint.tls_config(tls).context("sandbox: tls_dir")?;
     }
-    Ok(endpoint)
+    if let Ok(token) = std::env::var(TOKEN_VAR) {
+        ensure!(
+            config.gateway.starts_with("https://"),
+            "{TOKEN_VAR} is set, but would go unencrypted to {}",
+            config.gateway
+        );
+        client.auth = Some(AuthConfig::oidc(token));
+    }
+    Ok(client)
 }
 
 fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -212,13 +172,16 @@ impl Gateway {
                 template: Some(SandboxTemplate {
                     image: config.image.clone(),
                     resources: Some(resources(config)),
+                    ..Default::default()
                 }),
                 policy: Some(policy(&config.network)),
                 // Without a command it is a shell, which takes 5 seconds to end.
                 command: vec!["sleep".to_string(), "infinity".to_string()],
+                ..Default::default()
             }),
+            ..Default::default()
         };
-        let mut client = self.client.clone();
+        let mut client = self.client.raw_grpc();
         let ready = async {
             client.create_sandbox(request).await?;
             let request = WatchSandboxRequest {
@@ -226,6 +189,7 @@ impl Gateway {
                 follow_status: true,
                 stop_on_terminal: true,
                 workspace_scope: self.workspace(),
+                ..Default::default()
             };
             let mut events = client.watch_sandbox(request).await?.into_inner();
             let mut last = None;
@@ -278,16 +242,17 @@ impl Gateway {
             // A shell's startup files could write to the output.
             no_login_shell: true,
             workspace_scope: self.workspace(),
+            ..Default::default()
         });
         // The worker's input ends with these messages.
         let input = ReaderStream::with_capacity(input, CHUNK)
-            .map_while(|chunk| chunk.ok().map(exec_sandbox_input::Payload::Stdin));
+            .map_while(|chunk| Some(exec_sandbox_input::Payload::Stdin(chunk.ok()?.to_vec())));
         let messages = tokio_stream::once(start)
             .chain(input)
             .map(|payload| ExecSandboxInput {
                 payload: Some(payload),
             });
-        let mut client = self.client.clone();
+        let mut client = self.client.raw_grpc();
         let events = timeout(STEP_TIMEOUT, client.exec_sandbox_interactive(messages))
             .await
             .context("the OpenShell sandbox does not respond")?
@@ -302,7 +267,7 @@ impl Gateway {
     async fn end(&self, name: &str) {
         let error = match timeout(STEP_TIMEOUT, self.delete(name)).await {
             Ok(Ok(())) => return debug!(sandbox = name, "Deleted the OpenShell sandbox"),
-            Ok(Err(e)) => text(&e),
+            Ok(Err(e)) => e.grpc_status().map_or_else(|| e.to_string(), text),
             Err(_) => "the gateway does not respond".to_string(),
         };
         warn!(
@@ -311,19 +276,20 @@ impl Gateway {
         );
     }
 
-    async fn delete(&self, name: &str) -> Result<(), Status> {
-        let request = DeleteSandboxRequest {
-            name: name.to_string(),
+    async fn delete(&self, name: &str) -> Result<(), SdkError> {
+        let options = DeleteOptions {
             allow_missing: true,
-            workspace_scope: self.workspace(),
         };
-        self.client.clone().delete_sandbox(request).await?;
+        let workspace = self.client.workspace(&self.config.workspace);
+        workspace.delete_sandbox(name, options).await?;
         Ok(())
     }
 
     fn workspace(&self) -> Option<WorkspaceSelector> {
         Some(WorkspaceSelector {
-            selection: Some(Selection::Workspace(self.config.workspace.clone())),
+            selection: Some(workspace_selector::Selection::Workspace(
+                self.config.workspace.clone(),
+            )),
         })
     }
 }
@@ -367,6 +333,7 @@ fn policy(network: &[Destination]) -> SandboxPolicy {
         ports: vec![destination.port.into()],
         // The gateway would replace the server's certificate with its own.
         tls: NetworkTlsMode::Skip.into(),
+        ..Default::default()
     });
     let rule = NetworkPolicyRule {
         name: "worker".to_string(),
@@ -390,6 +357,7 @@ fn policy(network: &[Destination]) -> SandboxPolicy {
             [] => HashMap::new(),
             _ => HashMap::from([("worker".to_string(), rule)]),
         },
+        ..Default::default()
     }
 }
 
@@ -497,8 +465,14 @@ mod tests {
                 follow_status: true,
                 stop_on_terminal: true,
                 workspace_scope: launcher.gateway.workspace(),
+                ..Default::default()
             };
-            let watched = launcher.gateway.client.clone().watch_sandbox(request).await;
+            let watched = launcher
+                .gateway
+                .client
+                .raw_grpc()
+                .watch_sandbox(request)
+                .await;
             if watched.is_err_and(|e| e.code() == tonic::Code::NotFound) {
                 return true;
             }

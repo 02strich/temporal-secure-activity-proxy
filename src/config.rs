@@ -295,6 +295,11 @@ impl Config {
         self.startup_timeout + self.shutdown_grace
     }
 
+    /// Time a sandbox must still last to start another worker in it.
+    pub fn min_time_left(&self) -> Duration {
+        self.replace_time() + MIN_SERVING_TIME / 2
+    }
+
     pub fn pool_size(&self) -> usize {
         self.pool_size.unwrap_or(1)
     }

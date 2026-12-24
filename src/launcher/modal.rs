@@ -1,23 +1,29 @@
 //! Runs workers on Modal, a service that runs containers and virtual machines. Every worker gets a
-//! virtual machine of its own, which Modal calls a sandbox. It is ended with the worker, and by
-//! Modal itself after a time limit, which covers a proxy that is gone.
+//! virtual machine of its own, which Modal calls a sandbox. Only workers of a session share one, if
+//! they belong to different proxies. It is ended with the last worker, and by Modal itself after a
+//! time limit, which covers a proxy that is gone.
 
 use super::{
     BoxFuture, Launched, Launcher, Program,
-    remote::{self, STEP_TIMEOUT},
+    remote::{self, Found, Process, STEP_TIMEOUT, Service},
 };
 use crate::config::ModalConfig;
 use anyhow::{Context, bail};
 use modal::{
     App, AppLookupParams, Client, ContainerProcess, ExecParams, Image, OutputStream, Sandbox,
-    SandboxCreateParams, SandboxRuntime, Stdin,
+    SandboxCreateParams, SandboxListParams, SandboxRuntime, Stdin,
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex},
     time::{Instant, sleep, timeout},
 };
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 /// Runs the worker in a session, and so a process group, of its own. When the worker is gone,
 /// whatever it left in the group is killed, because that could keep its output open.
@@ -37,6 +43,8 @@ exit $code
 const PROBE_LIMIT: Duration = Duration::from_secs(120);
 /// Modal ends a sandbox this much later than the proxy should have.
 const LIMIT_MARGIN: Duration = Duration::from_secs(10);
+/// A sandbox that proxies share has its name in this tag too.
+const SESSION_TAG: &str = "session";
 /// How long the output may stay open after the input failed. It ends too if the worker exited.
 const INPUT_FAILED_TIMEOUT: Duration = Duration::from_secs(5);
 /// Input is sent to Modal in messages of at most this size.
@@ -54,12 +62,18 @@ struct Account {
     image: Image,
     env: HashMap<String, String>,
     config: ModalConfig,
+    /// A shared sandbox must last at least this long for another worker.
+    min_time_left: Duration,
 }
 
 impl ModalLauncher {
     /// Signs in to Modal and runs a command in a sandbox, to find out now whether everything is in
     /// place.
-    pub async fn connect(program: Program, config: ModalConfig) -> anyhow::Result<Self> {
+    pub async fn connect(
+        program: Program,
+        config: ModalConfig,
+        min_time_left: Duration,
+    ) -> anyhow::Result<Self> {
         let env = remote::env(&program)?;
         let client = Client::from_env().context("Modal")?;
         let app = client
@@ -88,9 +102,10 @@ impl ModalLauncher {
             image,
             env,
             config,
+            min_time_left,
         });
-        let probe = vec!["true".to_string()];
-        let mut probe = account.clone().start(probe, Some(PROBE_LIMIT)).await?;
+        let probe = run_worker(vec!["true".to_string()]);
+        let mut probe = remote::start(account.clone(), probe, Some(PROBE_LIMIT)).await?;
         let status = probe.worker.wait().await?;
         if !status.success() {
             bail!("the Modal sandbox does not work ({status}), see the output above");
@@ -103,56 +118,57 @@ impl ModalLauncher {
 }
 
 impl Launcher for ModalLauncher {
-    fn launch(&self, limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
+    fn launch(
+        &self,
+        limit: Option<Duration>,
+        session: Option<Uuid>,
+    ) -> BoxFuture<'_, anyhow::Result<Launched>> {
+        let (account, command) = (self.account.clone(), self.command.clone());
         // In a task of its own, so that dropping the future does not cut off a call to Modal and
         // lose track of what it started. A worker nobody takes is dropped and so ended.
-        let start = tokio::spawn(self.account.clone().start(self.command.clone(), limit));
+        let start = tokio::spawn(async move {
+            match session {
+                Some(session) => {
+                    let names = account.shared_names(session);
+                    remote::start_shared(account, names, command).await
+                }
+                None => remote::start(account, run_worker(command), limit).await,
+            }
+        });
         Box::pin(async { start.await.context("starting a worker on Modal failed")? })
     }
 }
 
+/// A sandbox and when Modal ends it.
+struct ModalSandbox {
+    sandbox: Sandbox,
+    ends_at: Instant,
+}
+
 impl Account {
-    async fn start(
-        self: Arc<Self>,
-        command: Vec<String>,
+    fn shared_names(&self, session: Uuid) -> [String; 2] {
+        remote::shared_names(session, &self.config).map(|name| format!("session-{name}"))
+    }
+}
+
+impl Service for Account {
+    type Sandbox = ModalSandbox;
+
+    async fn create(
+        &self,
+        name: Option<&str>,
         limit: Option<Duration>,
-    ) -> anyhow::Result<Launched> {
+    ) -> anyhow::Result<Option<ModalSandbox>> {
+        let config = &self.config;
         let lifetime = match limit {
             // In whole seconds, as Modal wants it.
             Some(limit) => {
                 Duration::from_secs((limit + LIMIT_MARGIN).as_secs()).min(ModalConfig::MAX_LIFETIME)
             }
-            None => self.config.lifetime(),
+            None => config.lifetime(),
         };
         let ends_at = Instant::now() + lifetime;
-        let sandbox = self.create_sandbox(lifetime).await?;
-        let process = match self.exec(&sandbox, command).await {
-            Ok(process) => process,
-            Err(e) => {
-                end(&sandbox).await;
-                return Err(e);
-            }
-        };
-        let id = sandbox.id().to_string();
-        let (input, worker_input) = duplex(CHUNK);
-        let (worker_output, output) = duplex(CHUNK);
-        let serve = async {
-            serve(process, worker_input, worker_output)
-                .await
-                .map_err(|e| format!("lost the connection to the Modal sandbox: {e}"))
-        };
-        let end = async move { end(&sandbox).await };
-        Ok(remote::spawn_task(
-            id,
-            Some(ends_at),
-            (input, output),
-            serve,
-            end,
-        ))
-    }
-
-    async fn create_sandbox(&self, lifetime: Duration) -> anyhow::Result<Sandbox> {
-        let config = &self.config;
+        let tags = name.map(|name| (SESSION_TAG.to_string(), name.to_string()));
         let params = SandboxCreateParams {
             // Modal's own default command takes 30s to end, this one none.
             command: ["sleep", "infinity"].map(String::from).to_vec(),
@@ -166,47 +182,97 @@ impl Account {
             timeout: Some(lifetime),
             block_network: !config.network,
             regions: config.region.iter().cloned().collect(),
+            name: name.map(String::from),
+            tags: tags.into_iter().collect(),
             ..Default::default()
         };
         let create = self.client.create_sandbox(&self.app, &self.image, params);
-        timeout(STEP_TIMEOUT, create)
+        let created = timeout(STEP_TIMEOUT, create)
             .await
-            .context("Modal took too long to create a sandbox")?
-            .context("could not create a Modal sandbox")
+            .context("Modal took too long to create a sandbox")?;
+        match created {
+            Ok(sandbox) => Ok(Some(ModalSandbox { sandbox, ends_at })),
+            Err(modal::Error::AlreadyExists(_)) if name.is_some() => Ok(None),
+            Err(e) => Err(e).context("could not create a Modal sandbox"),
+        }
     }
 
-    /// Starts the worker, once the sandbox is up.
-    async fn exec(
-        &self,
-        sandbox: &Sandbox,
-        command: Vec<String>,
-    ) -> anyhow::Result<ContainerProcess> {
-        let command = ["sh", "-c", RUN_WORKER, "worker"]
-            .map(String::from)
-            .into_iter()
-            .chain(command);
+    async fn find(&self, name: &str) -> anyhow::Result<Found<ModalSandbox>> {
+        // Found by its tag, because only the list says how old a sandbox is.
+        let params = SandboxListParams {
+            app_id: Some(self.app.app_id.clone()),
+            tags: HashMap::from([(SESSION_TAG.to_string(), name.to_string())]),
+            ..Default::default()
+        };
+        let sandboxes = timeout(STEP_TIMEOUT, self.client.list_sandboxes(params))
+            .await
+            .context("Modal does not respond")?
+            .context("could not look for a Modal sandbox")?;
+        let Some(info) = sandboxes.into_iter().next() else {
+            return Ok(Found::Gone);
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
+        let age = Duration::try_from_secs_f64(now - info.created_at).unwrap_or_default();
+        let left = self.config.lifetime().saturating_sub(age);
+        if left < self.min_time_left {
+            return Ok(Found::EndsSoon);
+        }
+        Ok(Found::Sandbox(ModalSandbox {
+            sandbox: self.client.sandbox_from_id(info.sandbox_id),
+            ends_at: Instant::now() + left,
+        }))
+    }
+
+    async fn run(&self, sandbox: &ModalSandbox, command: Vec<String>) -> anyhow::Result<Process> {
         let params = ExecParams {
             env: self.env.clone(),
             ..Default::default()
         };
-        timeout(STEP_TIMEOUT, sandbox.exec(command, params))
+        let process = timeout(STEP_TIMEOUT, sandbox.sandbox.exec(command, params))
             .await
             .context("the Modal sandbox does not respond")?
-            .context("could not start the worker in the Modal sandbox")
+            .context("could not start the worker in the Modal sandbox")?;
+        let (input, worker_input) = duplex(CHUNK);
+        let (worker_output, output) = duplex(CHUNK);
+        let serve = async {
+            serve(process, worker_input, worker_output)
+                .await
+                .map_err(|e| format!("lost the connection to the Modal sandbox: {e}"))
+        };
+        Ok(Process {
+            input,
+            output,
+            serve: Box::pin(serve),
+        })
+    }
+
+    async fn end(&self, ModalSandbox { sandbox, .. }: &ModalSandbox) {
+        let error = match timeout(STEP_TIMEOUT, sandbox.terminate()).await {
+            Ok(Ok(())) => return debug!(sandbox = sandbox.id(), "Ended the Modal sandbox"),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "Modal does not respond".to_string(),
+        };
+        warn!(
+            sandbox = sandbox.id(),
+            error, "Could not end a Modal sandbox, it runs until its time limit"
+        );
+    }
+
+    fn id(sandbox: &ModalSandbox) -> String {
+        sandbox.sandbox.id().to_string()
+    }
+
+    fn ends_at(sandbox: &ModalSandbox) -> Option<Instant> {
+        Some(sandbox.ends_at)
     }
 }
 
-/// Ends a sandbox and everything in it.
-async fn end(sandbox: &Sandbox) {
-    let error = match timeout(STEP_TIMEOUT, sandbox.terminate()).await {
-        Ok(Ok(())) => return debug!(sandbox = sandbox.id(), "Ended the Modal sandbox"),
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "Modal does not respond".to_string(),
-    };
-    warn!(
-        sandbox = sandbox.id(),
-        error, "Could not end a Modal sandbox, it runs until its time limit"
-    );
+fn run_worker(command: Vec<String>) -> Vec<String> {
+    ["sh", "-c", RUN_WORKER, "worker"]
+        .map(String::from)
+        .into_iter()
+        .chain(command)
+        .collect()
 }
 
 /// Carries a worker's streams until its output ends, then returns its exit code.
@@ -281,7 +347,9 @@ mod tests {
             lifetime: Some(10 * MINUTE),
             network: false,
         };
-        ModalLauncher::connect(program, config).await.unwrap()
+        ModalLauncher::connect(program, config, MINUTE)
+            .await
+            .unwrap()
     }
 
     async fn soon<T>(what: impl Future<Output = T>) -> T {
@@ -315,7 +383,7 @@ mod tests {
     #[ignore = "needs Modal"]
     async fn worker_talks_over_its_streams_and_exits_when_input_closes() {
         let launcher = connect("echo $PASSED; cat; exit 3").await;
-        let mut launched = launcher.launch(Some(MINUTE)).await.unwrap();
+        let mut launched = launcher.launch(Some(MINUTE), None).await.unwrap();
         assert_eq!(line(&mut launched).await, "a value");
         let sent: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
         let mut received = Vec::new();
@@ -338,7 +406,7 @@ mod tests {
     async fn what_a_worker_started_ends_with_it() {
         // The background process holds the output open.
         let launcher = connect("sleep 600 & echo started").await;
-        let mut launched = launcher.launch(Some(MINUTE)).await.unwrap();
+        let mut launched = launcher.launch(Some(MINUTE), None).await.unwrap();
         assert_eq!(line(&mut launched).await, "started");
         assert!(soon(launched.worker.wait()).await.unwrap().success());
         assert!(has_ended(&launcher, &launched.id).await);
@@ -350,10 +418,10 @@ mod tests {
         // Fills its output, which nobody reads, once it has said what it found.
         let launcher =
             connect("ls /tmp | wc -l; echo x > /tmp/file; read; exec cat /dev/zero").await;
-        let mut other = launcher.launch(None).await.unwrap();
+        let mut other = launcher.launch(None, None).await.unwrap();
         assert_eq!(line(&mut other).await, "0");
         for kill in [true, false] {
-            let mut launched = launcher.launch(None).await.unwrap();
+            let mut launched = launcher.launch(None, None).await.unwrap();
             assert_eq!(line(&mut launched).await, "0");
             launched.input.write_all(b"\n").await.unwrap();
             sleep(Duration::from_secs(2)).await;
@@ -379,9 +447,39 @@ mod tests {
         let launcher = connect("sleep 600").await;
         let started = Instant::now();
         let limit = Duration::from_secs(5);
-        let mut launched = launcher.launch(Some(limit)).await.unwrap();
+        let mut launched = launcher.launch(Some(limit), None).await.unwrap();
         let end = timeout(MINUTE, launched.worker.wait()).await.unwrap();
         assert!(!end.is_ok_and(|status| status.success()));
         assert!(started.elapsed() >= limit + Duration::from_secs(9));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Modal"]
+    async fn workers_of_a_session_share_a_sandbox() {
+        let script = "echo x >> /tmp/file; wc -l < /tmp/file; sleep 600 & cat";
+        // Two proxies.
+        let (one, other) = tokio::join!(connect(script), connect(script));
+        let session = Some(Uuid::new_v4());
+        let (first, second) = tokio::join!(one.launch(None, session), other.launch(None, session));
+        let (mut first, mut second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first.id, second.id);
+        let lines = [line(&mut first).await, line(&mut second).await];
+        assert!(lines.contains(&"2".to_string()), "{lines:?}");
+        let mut elsewhere = one.launch(None, Some(Uuid::new_v4())).await.unwrap();
+        assert_eq!(line(&mut elsewhere).await, "1");
+        soon(elsewhere.worker.kill()).await.unwrap();
+
+        soon(first.worker.kill()).await.unwrap();
+        second.input.write_all(b"still here\n").await.unwrap();
+        assert_eq!(line(&mut second).await, "still here");
+        let mut third = one.launch(None, session).await.unwrap();
+        assert_eq!(line(&mut third).await, "3");
+        soon(second.worker.kill()).await.unwrap();
+        soon(third.worker.kill()).await.unwrap();
+        assert!(has_ended(&one, &first.id).await);
+        // The name is free again.
+        let mut next = other.launch(None, session).await.unwrap();
+        assert_eq!(line(&mut next).await, "1");
+        soon(next.worker.kill()).await.unwrap();
     }
 }

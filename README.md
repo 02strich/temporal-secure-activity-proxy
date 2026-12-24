@@ -73,6 +73,10 @@ and keeps workflows apart. The proxy cannot tell when a workflow is done. With
 also ends, and its files are lost, when a task runs past its timeout or when more than
 `max_sessions` workflows need a process. So set `max_sessions` to at least the number
 of workflows active at the same time.
+
+Several proxies can serve the same task queue. On Modal and OpenShell their workers for
+one workflow ID share a sandbox, and so its files. With the other sandbox types, and
+without one, each proxy has its own. `max_sessions` counts for each proxy.
 Section 2.4 of the [spec](docs/SPEC.md#24-lifecycle--per-session) has the details.
 
 `per-task` keeps tasks apart, but each one pays for starting the worker, and that
@@ -198,8 +202,9 @@ network = [] # or e.g. ["api.example.com:443"]
 
 `tls_dir` has the certificates for the gateway, in the files the `openshell` command
 keeps for each gateway. For a gateway that wants a token, set `OPENSHELL_TOKEN` for
-the proxy. The image needs the worker, `sh`, `sleep` and a user other than root. No
-environment variables are passed unless `pass_env` names them.
+the proxy. The image needs the worker, `sh`, `sleep` and a user other than root, and for
+`"per-session"` also `setsid`. No environment variables are passed unless `pass_env`
+names them.
 
 A sandbox and its worker take 2 to 3 seconds to start with Docker. With `"per-task"`,
 every task waits for that, and it counts against the task's timeouts. With `"pool"`,

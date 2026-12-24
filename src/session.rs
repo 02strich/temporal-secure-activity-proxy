@@ -28,6 +28,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, info_span, warn};
+use uuid::Uuid;
 
 /// The stdio protocol version this host speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -53,6 +54,8 @@ pub struct Handover {
 
 /// Tasks for a worker that serves one workflow ID.
 pub struct MoreTasks {
+    /// Stands for the workflow ID. The same in every proxy that serves the same workers.
+    pub session: Uuid,
     /// Ends when no more tasks will come. The worker then finishes those it has and exits.
     pub tasks: mpsc::UnboundedReceiver<Task>,
     /// How many tasks the worker took so far, the one it was started for included.
@@ -116,7 +119,7 @@ pub async fn run_pooled(ctx: &Ctx, handover: Handover, predecessor: Option<Hando
         // It has no task yet, so there is no reason to wait for it.
         grace: Duration::ZERO,
     };
-    match start(ctx, &limit, None, None).await {
+    match start(ctx, &limit, None, None, None).await {
         Ok((mut session, id)) => {
             session.handover = handover;
             session.predecessor = predecessor;
@@ -156,7 +159,7 @@ pub async fn run_assigned(
             .map_or(ready_by, |d| ready_by.min(d.into())),
         grace: ctx.config.shutdown_grace,
     };
-    let run_limit = match queue {
+    let run_limit = match &queue {
         // Nobody knows how long tasks will come.
         Some(_) => None,
         // After its task, the worker still has time to exit.
@@ -165,7 +168,8 @@ pub async fn run_assigned(
             .time_left()
             .map(|left| left + ctx.config.shutdown_grace),
     };
-    match start(ctx, &limit, run_limit, room).await {
+    let shared = queue.as_ref().map(|queue| queue.session);
+    match start(ctx, &limit, run_limit, room, shared).await {
         Ok((mut session, id)) => {
             session.inflight.insert(token, task.inflight);
             session.assignment = Some(Assignment {
@@ -208,19 +212,21 @@ impl StartLimit {
     }
 }
 
-/// Launches a worker that may run for `run_limit`, once `room` is set if there is one. Returns its
-/// session and the id to log it under.
+/// Launches a worker that may run for `run_limit`, once `room` is set if there is one. Workers of
+/// other proxies that belong to the same session, `shared`, can be in the same sandbox. Returns the
+/// worker's session and the id to log it under.
 async fn start<'a>(
     ctx: &'a Ctx,
     limit: &StartLimit,
     run_limit: Option<Duration>,
     room: Option<CancellationToken>,
+    shared: Option<Uuid>,
 ) -> Result<(Session<'a>, String), End> {
     let launch = async {
         if let Some(room) = room {
             room.cancelled().await;
         }
-        ctx.launcher.launch(run_limit).await
+        ctx.launcher.launch(run_limit, shared).await
     };
     let Launched {
         id,

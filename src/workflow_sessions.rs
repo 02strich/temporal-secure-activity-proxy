@@ -23,8 +23,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 pub struct Settings {
+    /// Differs between proxies whose workers must not share a sandbox.
+    pub scope: Uuid,
     /// Where the workflows are that activities belong to.
     pub namespace: String,
     /// The kinds of tasks to serve.
@@ -204,7 +207,8 @@ where
             workflow,
         };
         let idle_tx = self.idle_tx.clone();
-        let queue = session.workflow.is_some().then(|| MoreTasks {
+        let queue = session.workflow.as_ref().map(|workflow| MoreTasks {
+            session: Uuid::new_v5(&self.settings.scope, format!("{workflow:?}").as_bytes()),
             tasks,
             taken: 1,
             idle: Box::new(move |taken| {
@@ -439,6 +443,7 @@ mod tests {
                 };
                 let dispatcher = Dispatcher::start(source, true, true, 5);
                 let settings = Settings {
+                    scope: Uuid::nil(),
                     namespace: "default".to_string(),
                     kinds,
                     max_sessions,

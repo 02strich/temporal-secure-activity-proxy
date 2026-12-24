@@ -129,8 +129,8 @@ The proxy's identity on every request to the server is
    to. For sessions not to end early, `max_sessions` must be at least the number of
    workflows that are active at the same time.
 6. When a worker exits or is killed, what it held is lost. The next task of that
-   workflow ID gets a new worker in an empty sandbox. That goes for a retry after a
-   timeout as well (5.5).
+   workflow ID gets a new worker in an empty sandbox, unless other proxies still use
+   the old one (11). That goes for a retry after a timeout as well (5.5).
 7. While a task is past its timeout, or less than 500ms before it, the worker gets no
    others. They wait until it has finished or the worker is killed, and then go to the
    next. One that times out while it waits is dropped, because the server has already
@@ -142,12 +142,20 @@ The proxy's identity on every request to the server is
 9. A task that names no workflow gets a worker of its own, as in 2.3. That is the case
    for an activity that no workflow started, for a Nexus operation without such a link
    and for the cancellation of a Nexus operation, which never has one.
-10. Sessions belong to one proxy, with every sandbox type. If several proxies serve the
-    task queue, tasks of one workflow ID can go to each of them, and each starts a
-    worker in a sandbox of its own.
-    `max_sessions` counts for each proxy alone, on `"modal"` and `"openshell"` too: three
-    proxies can have three times as many sandboxes. A proxy whose places are all busy
-    leaves tasks on the task queue for the others.
+10. If several proxies serve the task queue, tasks of one workflow ID can go to each of
+    them, and each starts a worker of its own for it. On `"modal"` and `"openshell"`
+    these workers share one sandbox, see 11. With every other sandbox type, and without
+    one, each proxy has its own session. What an activity left in a worker's memory is
+    there only for tasks that go to the same proxy.
+11. Proxies share the sandbox of a workflow ID if they have the same namespace, task
+    queue, worker deployment version, `command`, names in `pass_env` and settings for
+    what the sandbox is, and the same Modal app or OpenShell workspace. The first one
+    creates it, and the last whose worker exits or is killed ends it. So a worker that
+    is killed, for example after a timeout, takes the files with it only if no other
+    proxy has one in the sandbox. The workers can see each other's files and processes.
+12. `max_sessions` counts for each proxy alone, and the workers in a shared sandbox
+    count for each of their proxies. A proxy whose places are all busy leaves tasks on
+    the task queue for the others.
 
 ### 2.5 Sandbox
 
@@ -225,7 +233,7 @@ to create user namespaces.
 ### 2.8 `type = "modal"`
 
 Uses a virtual machine on [Modal](https://modal.com), which Modal calls a sandbox.
-Every worker gets one of its own.
+Every worker gets one of its own, except for what 2.4 says about several proxies.
 
 | Setting      | Default  | Meaning                                                                                          |
 | ------------ | -------- | ------------------------------------------------------------------------------------------------ |
@@ -254,17 +262,20 @@ Every worker gets one of its own.
    and 10s before its end, the worker gets no more tasks and has
    `shutdown_grace` to finish those it has. Then it is killed, and unfinished ones are
    lost (6). The next task gets a new sandbox, without the files of the old one.
+   Proxies that share a sandbox (2.4) also share the new one.
    `lifetime` has the same minimum as for `"pool"`.
 6. If the proxy crashes, Modal ends the sandboxes at their time limit. For
    `"per-task"` that is 10s after the task's deadline and `shutdown_grace` have
-   passed, but at most 24h after the start. For the others it is the `lifetime`.
+   passed, but at most 24h after the start. For the others it is the `lifetime`, also
+   if other proxies share the sandbox and are done with it earlier.
 7. The proxy connects to `api.modal.com` and `*.w.modal.host`.
 
 ### 2.9 `type = "openshell"`
 
 Uses a sandbox of an [OpenShell](https://github.com/ai-openshell/openshell) gateway,
 which has to be running. The gateway decides whether that is a container, a pod on
-Kubernetes or a virtual machine. Every worker gets one of its own.
+Kubernetes or a virtual machine. Every worker gets one of its own, except for what
+2.4 says about several proxies.
 
 | Setting      | Default     | Meaning                                                                                                                                                                                                     |
 | ------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -281,7 +292,7 @@ Kubernetes or a virtual machine. Every worker gets one of its own.
    `OPENSHELL_TOKEN`, or both. It does not renew the token, and refuses to send it to
    an `http://` gateway. Naming an `OPENSHELL_*` variable in `pass_env` is an error.
 2. The image holds the worker program and everything it needs, plus `sh` and
-   `sleep`. It should name a user other than root, because the gateway may refuse
+   `sleep`, and `setsid` for `"per-session"`. It should name a user other than root, because the gateway may refuse
    it otherwise. `command` is run in the image. Nothing is copied from the proxy's
    machine.
 3. A worker can read the whole image, and write only to its working directory and
@@ -289,7 +300,8 @@ Kubernetes or a virtual machine. Every worker gets one of its own.
    gateway's operator can.
 4. OpenShell has no time limit for sandboxes. If the proxy crashes, OpenShell ends the
    workers, but their sandboxes stay until someone deletes them, together with
-   anything a worker left running in them. They have the label
+   anything a worker left running in them. One that is shared (2.4) is deleted when
+   the other proxies are done with it. The sandboxes have the label
    `managed-by=temporal-secure-activity-proxy`.
 5. OpenShell ends a worker that leaves more than 4 MiB of its input unread, with exit
    code 74.
@@ -299,7 +311,8 @@ Kubernetes or a virtual machine. Every worker gets one of its own.
 
 1. Every worker gets a sandbox of its own, and with `lifecycle = "per-task"` so does
    every task, with `"per-session"` every workflow ID. Workers cannot see each
-   other's files, except in the directories listed in `write`.
+   other's files, except in the directories listed in `write`, and in a sandbox that
+   several proxies share for one workflow ID (2.4).
 2. With `"per-task"`, starting the sandbox and the worker is part of every task and
    counts against its timeouts, the heartbeat timeout included (5.4). With
    `"modal"`, and with `"openshell"` on Docker, this takes 2 to 3 seconds, and can
@@ -309,7 +322,8 @@ Kubernetes or a virtual machine. Every worker gets one of its own.
 The rest is only about `"modal"` and `"openshell"`:
 
 3. The proxy ends the sandbox when its worker has exited or has to be killed (2.1,
-   2.3, 2.4, 5, 7). Everything in it ends with it.
+   2.3, 2.4, 5, 7). Everything in it ends with it. If workers of other proxies share
+   the sandbox (2.4), only the worker and what it started is ended.
 4. The first start with an image takes longer, because the image has to be fetched.
 5. The proxy ignores `HTTP_PROXY` and `HTTPS_PROXY` when it connects to Modal or the
    gateway. It must be able to reach them without an HTTP proxy.

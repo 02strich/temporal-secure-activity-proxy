@@ -1,8 +1,10 @@
-//! Gives all activities of a workflow ID to the same worker process. Decides when such a worker
-//! starts, which tasks it gets and when it ends; [crate::session] runs it.
+//! Gives all tasks of a workflow ID to the same worker process. Decides when such a worker starts,
+//! which tasks it gets and when it ends; [crate::session] runs it.
 //!
-//! The dispatcher is asked for tasks only while fewer than the most sessions are busy. So for each
-//! task it sends there is a free place, or a session without a task that can be ended for it.
+//! Activities and Nexus tasks have the same number of places each, so that neither can keep the
+//! other out. A place is taken by an open request to the dispatcher for a task of that kind, and
+//! then by the session that this task made busy. An idle session takes none, and is ended if the
+//! place it runs in is needed. So there is room for each task the dispatcher sends.
 
 use crate::{
     dispatch::{Dispatcher, Response, Task, TaskSource},
@@ -10,6 +12,10 @@ use crate::{
     tasks::TaskKind,
 };
 use std::{future::Future, time::Duration};
+use temporalio_common::protos::temporal::api::{
+    common::v1::link,
+    nexus::v1::{request, workflow_event_link_from_nexus},
+};
 use tokio::{
     sync::mpsc,
     task::JoinSet,
@@ -18,10 +24,22 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-pub struct Limits {
+pub struct Settings {
+    /// Where the workflows are that activities belong to.
+    pub namespace: String,
+    /// The kinds of tasks to serve.
+    pub kinds: Vec<TaskKind>,
+    /// Most sessions for each kind.
     pub max_sessions: usize,
-    /// How long a session waits for another task.
-    pub idle_timeout: Duration,
+    /// How long a session waits for another task. Without it there is no limit.
+    pub idle_timeout: Option<Duration>,
+}
+
+/// Workflows of other namespaces can come up as callers of Nexus operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkflowKey {
+    namespace: String,
+    workflow_id: String,
 }
 
 /// What a worker is started for.
@@ -36,24 +54,25 @@ pub struct Job {
 /// One worker process, from before its start until it is gone.
 struct Session {
     id: u64,
-    /// `None` for an activity that was not started by a workflow.
-    workflow_id: Option<String>,
+    /// `None` for a task that does not say which workflow it is for.
+    workflow: Option<WorkflowKey>,
     /// `None` once the session gets no more tasks.
     tasks: Option<mpsc::UnboundedSender<Task>>,
     /// How many tasks it was given.
     given: u64,
     /// Since when it has finished all of them.
     idle_since: Option<Instant>,
+    /// Whose place it takes while it is not idle.
+    place: TaskKind,
     evict: CancellationToken,
     /// Set when the process is gone.
     gone: CancellationToken,
 }
 
 struct Sessions<F> {
-    limits: Limits,
+    settings: Settings,
     run_worker: F,
-    /// Those that take up a place. An evicted session is not among them, because its place already
-    /// belongs to the one that waits for its end.
+    /// Without evicted sessions, which are replaced by one that waits for their end.
     sessions: Vec<Session>,
     workers: JoinSet<(u64, Option<MoreTasks>)>,
     last_id: u64,
@@ -62,11 +81,11 @@ struct Sessions<F> {
     closed: bool,
 }
 
-/// Serves activities until the dispatcher is closed after `shutdown`, and every worker is gone.
+/// Serves tasks until the dispatcher is closed after `shutdown`, and every worker is gone.
 /// `run_worker` runs one worker until it is gone, and returns the queue it was given.
 pub async fn run<S, F, W>(
     dispatcher: &Dispatcher<S>,
-    limits: Limits,
+    settings: Settings,
     shutdown: impl Future,
     run_worker: F,
 ) where
@@ -76,7 +95,7 @@ pub async fn run<S, F, W>(
 {
     let (idle_tx, mut idle_rx) = mpsc::unbounded_channel();
     let mut sessions = Sessions {
-        limits,
+        settings,
         run_worker,
         sessions: Vec::new(),
         workers: JoinSet::new(),
@@ -87,13 +106,16 @@ pub async fn run<S, F, W>(
     let (tx, mut rx) = mpsc::unbounded_channel();
     // Dropped at shutdown. Then only the dispatcher can still send, until it closes.
     let mut tx = Some(tx);
-    let mut waiting = 0;
+    // How many requests to the dispatcher are open.
+    let mut waiting: Vec<_> = sessions.settings.kinds.iter().map(|k| (*k, 0)).collect();
     tokio::pin!(shutdown);
     while !(sessions.closed && sessions.workers.is_empty()) {
         if let Some(tx) = &tx {
-            while waiting + sessions.busy() < sessions.limits.max_sessions {
-                dispatcher.wait_for_task(TaskKind::Activity, 0, tx);
-                waiting += 1;
+            for (kind, waiting) in &mut waiting {
+                while *waiting + sessions.busy(*kind) < sessions.settings.max_sessions {
+                    dispatcher.wait_for_task(*kind, 0, tx);
+                    *waiting += 1;
+                }
             }
         }
         let idle_end = sessions.next_idle_end();
@@ -101,8 +123,11 @@ pub async fn run<S, F, W>(
             _ = &mut shutdown, if tx.is_some() => tx = None,
             task = rx.recv(), if !sessions.closed => match task {
                 Some((_, task)) => {
-                    waiting -= 1;
-                    sessions.assign(task);
+                    let kind = task.response.kind();
+                    for (_, waiting) in waiting.iter_mut().filter(|(k, _)| *k == kind) {
+                        *waiting -= 1;
+                    }
+                    sessions.assign(task, kind);
                 }
                 None => sessions.close(),
             },
@@ -126,38 +151,43 @@ where
     F: Fn(Job) -> W,
     W: Future<Output = Option<MoreTasks>> + Send + 'static,
 {
-    fn busy(&self) -> usize {
+    /// How many places of a kind are taken by sessions.
+    fn busy(&self, kind: TaskKind) -> usize {
         self.sessions
             .iter()
-            .filter(|s| s.idle_since.is_none())
+            .filter(|s| s.idle_since.is_none() && s.place == kind)
             .count()
     }
 
-    /// Gives a task to the session of its workflow ID, which is started if there is none.
-    fn assign(&mut self, task: Task) {
-        let workflow_id = workflow_id(&task.response);
+    /// Gives a task to the session of its workflow ID, which is started if there is none. If that
+    /// makes a session busy, it takes a place of the kind `place`.
+    fn assign(&mut self, task: Task, place: TaskKind) {
+        let workflow = self.workflow_of(&task.response);
         let session = self.sessions.iter_mut().find_map(|s| {
             let tasks = s.tasks.clone()?;
-            (s.workflow_id == workflow_id).then_some((s, tasks))
+            (s.workflow == workflow).then_some((s, tasks))
         });
         let Some((session, tasks)) = session else {
-            return self.start(workflow_id, task);
+            return self.start(workflow, task, place);
         };
         // Works even if the worker is on its way out: see `on_gone`.
         match tasks.send(task) {
             Ok(()) => {
                 session.given += 1;
-                session.idle_since = None;
+                if session.idle_since.take().is_some() {
+                    session.place = place;
+                }
             }
             Err(e) => {
                 session.tasks = None;
-                self.start(workflow_id, e.0);
+                self.start(workflow, e.0, place);
             }
         }
     }
 
-    fn start(&mut self, workflow_id: Option<String>, task: Task) {
-        let room = (self.sessions.len() >= self.limits.max_sessions)
+    fn start(&mut self, workflow: Option<WorkflowKey>, task: Task, place: TaskKind) {
+        let places = self.settings.kinds.len() * self.settings.max_sessions;
+        let room = (self.sessions.len() >= places)
             .then(|| self.evict())
             .flatten();
         self.last_id += 1;
@@ -165,15 +195,16 @@ where
         let (tasks_tx, tasks) = mpsc::unbounded_channel();
         let session = Session {
             id,
-            tasks: (workflow_id.is_some() && !self.closed).then_some(tasks_tx),
+            tasks: (workflow.is_some() && !self.closed).then_some(tasks_tx),
             given: 1,
             idle_since: None,
+            place,
             evict: CancellationToken::new(),
             gone: CancellationToken::new(),
-            workflow_id,
+            workflow,
         };
         let idle_tx = self.idle_tx.clone();
-        let queue = session.workflow_id.is_some().then(|| MoreTasks {
+        let queue = session.workflow.is_some().then(|| MoreTasks {
             tasks,
             taken: 1,
             idle: Box::new(move |taken| {
@@ -183,7 +214,7 @@ where
             ended: false,
         });
         info!(
-            workflow_id = session.workflow_id,
+            workflow_id = session.workflow_id(),
             "Starting a worker for a session"
         );
         let worker = (self.run_worker)(Job { task, queue, room });
@@ -205,7 +236,7 @@ where
             .min_by_key(|(_, s)| s.idle_since)?;
         let session = self.sessions.swap_remove(index);
         warn!(
-            workflow_id = session.workflow_id,
+            workflow_id = session.workflow_id(),
             "Ending an idle session early, because max_sessions is reached"
         );
         session.evict.cancel();
@@ -222,38 +253,46 @@ where
     }
 
     fn on_gone(&mut self, id: u64, queue: Option<MoreTasks>) {
-        self.sessions.retain(|s| s.id != id);
+        let session = self.sessions.iter().position(|s| s.id == id);
+        // Not found if it was evicted, and then it was given no more tasks.
+        let Some(session) = session.map(|index| self.sessions.swap_remove(index)) else {
+            return;
+        };
         // Tasks that came while the worker was on its way out get another.
         if let Some(mut queue) = queue {
             while let Ok(task) = queue.tasks.try_recv() {
                 if !task.is_expired() {
-                    self.assign(task);
+                    self.assign(task, session.place);
                 }
             }
         }
     }
 
     fn next_idle_end(&self) -> Option<Instant> {
+        let idle_timeout = self.settings.idle_timeout?;
         self.sessions
             .iter()
             .filter(|s| s.tasks.is_some())
             .filter_map(|s| s.idle_since)
             .min()
-            .map(|since| since + self.limits.idle_timeout)
+            .map(|since| since + idle_timeout)
     }
 
     /// Lets the workers exit that waited long enough for another task.
     fn end_idle(&mut self) {
+        let Some(idle_timeout) = self.settings.idle_timeout else {
+            return;
+        };
         let now = Instant::now();
         for session in &mut self.sessions {
             if session
                 .idle_since
-                .is_some_and(|since| since + self.limits.idle_timeout <= now)
+                .is_some_and(|since| since + idle_timeout <= now)
                 && session.tasks.take().is_some()
             {
                 info!(
-                    workflow_id = session.workflow_id,
-                    "Ending a session that had no activity for a while"
+                    workflow_id = session.workflow_id(),
+                    "Ending a session that had no task for a while"
                 );
             }
         }
@@ -266,16 +305,39 @@ where
             session.tasks = None;
         }
     }
+
+    /// The workflow that started an activity, or that called a Nexus operation.
+    fn workflow_of(&self, response: &Response) -> Option<WorkflowKey> {
+        let key = match response {
+            Response::Activity(task) => WorkflowKey {
+                namespace: self.settings.namespace.clone(),
+                workflow_id: task.workflow_execution.as_ref()?.workflow_id.clone(),
+            },
+            Response::Nexus(task) => {
+                // Only the start of an operation has links.
+                let Some(request::Variant::StartOperation(start)) = &task.request.as_ref()?.variant
+                else {
+                    return None;
+                };
+                start.links.iter().find_map(|link| {
+                    match workflow_event_link_from_nexus(link).ok()?.variant? {
+                        link::Variant::WorkflowEvent(event) => Some(WorkflowKey {
+                            namespace: event.namespace,
+                            workflow_id: event.workflow_id,
+                        }),
+                        _ => None,
+                    }
+                })?
+            }
+        };
+        (!key.workflow_id.is_empty()).then_some(key)
+    }
 }
 
-fn workflow_id(response: &Response) -> Option<String> {
-    match response {
-        Response::Activity(task) => task
-            .workflow_execution
-            .as_ref()
-            .map(|e| e.workflow_id.clone())
-            .filter(|id| !id.is_empty()),
-        Response::Nexus(_) => None,
+impl Session {
+    /// For logs.
+    fn workflow_id(&self) -> Option<&str> {
+        self.workflow.as_ref().map(|w| w.workflow_id.as_str())
     }
 }
 
@@ -285,7 +347,9 @@ mod tests {
     use crate::tasks::InFlight;
     use temporalio_client::tonic::Status;
     use temporalio_common::protos::temporal::api::{
-        common::v1::WorkflowExecution, workflowservice::v1::PollActivityTaskQueueResponse,
+        common::v1::WorkflowExecution,
+        nexus::v1::{CancelOperationRequest, Link, Request, StartOperationRequest},
+        workflowservice::v1::{PollActivityTaskQueueResponse, PollNexusTaskQueueResponse},
     };
     use tokio::{
         sync::{Mutex, oneshot},
@@ -293,11 +357,18 @@ mod tests {
     };
 
     /// Answers polls with the tasks of the test.
-    struct FakeSource(Mutex<mpsc::UnboundedReceiver<Task>>);
+    struct FakeSource {
+        activities: Mutex<mpsc::UnboundedReceiver<Task>>,
+        nexus: Mutex<mpsc::UnboundedReceiver<Task>>,
+    }
 
     impl TaskSource for FakeSource {
-        async fn poll(&self, _kind: TaskKind) -> Result<Option<Task>, Status> {
-            match self.0.lock().await.recv().await {
+        async fn poll(&self, kind: TaskKind) -> Result<Option<Task>, Status> {
+            let tasks = match kind {
+                TaskKind::Activity => &self.activities,
+                TaskKind::Nexus => &self.nexus,
+            };
+            match tasks.lock().await.recv().await {
                 Some(task) => Ok(Some(task)),
                 None => std::future::pending().await,
             }
@@ -338,22 +409,38 @@ mod tests {
     }
 
     struct Fixture {
-        tasks: mpsc::UnboundedSender<Task>,
+        activities: mpsc::UnboundedSender<Task>,
+        nexus: mpsc::UnboundedSender<Task>,
         workers: mpsc::UnboundedReceiver<Worker>,
         shutdown: CancellationToken,
         served: tokio::task::JoinHandle<()>,
     }
 
     impl Fixture {
-        fn new(max_sessions: usize, idle_timeout: Duration) -> Self {
-            let (tasks, source) = mpsc::unbounded_channel();
+        fn new(max_sessions: usize, idle_timeout: Option<Duration>) -> Self {
+            Self::serving(&[TaskKind::Activity], max_sessions, idle_timeout)
+        }
+
+        fn serving(
+            kinds: &[TaskKind],
+            max_sessions: usize,
+            idle_timeout: Option<Duration>,
+        ) -> Self {
+            let (activities, activities_rx) = mpsc::unbounded_channel();
+            let (nexus, nexus_rx) = mpsc::unbounded_channel();
+            let kinds = kinds.to_vec();
             let (started, workers) = mpsc::unbounded_channel();
             let shutdown = CancellationToken::new();
             let requested = shutdown.clone();
             let served = tokio::spawn(async move {
-                let source = FakeSource(Mutex::new(source));
-                let dispatcher = Dispatcher::start(source, true, false, 5);
-                let limits = Limits {
+                let source = FakeSource {
+                    activities: Mutex::new(activities_rx),
+                    nexus: Mutex::new(nexus_rx),
+                };
+                let dispatcher = Dispatcher::start(source, true, true, 5);
+                let settings = Settings {
+                    namespace: "default".to_string(),
+                    kinds,
                     max_sessions,
                     idle_timeout,
                 };
@@ -373,12 +460,13 @@ mod tests {
                     dispatcher.close().await;
                 };
                 tokio::join!(
-                    run(&dispatcher, limits, requested.cancelled(), run_worker),
+                    run(&dispatcher, settings, requested.cancelled(), run_worker),
                     close
                 );
             });
             Self {
-                tasks,
+                activities,
+                nexus,
                 workers,
                 shutdown,
                 served,
@@ -399,7 +487,34 @@ mod tests {
                 inflight: InFlight::activity(&response, Duration::ZERO),
                 response: Response::Activity(Box::new(response)),
             };
-            self.tasks.send(task).unwrap();
+            self.activities.send(task).unwrap();
+        }
+
+        /// The start of a Nexus operation if there is a link to its caller, a cancellation if not.
+        fn send_nexus(&self, link: Option<&str>, token: &str) {
+            let variant = match link {
+                Some(url) => request::Variant::StartOperation(StartOperationRequest {
+                    links: vec![Link {
+                        url: url.to_string(),
+                        r#type: "temporal.api.common.v1.Link.WorkflowEvent".to_string(),
+                    }],
+                    ..Default::default()
+                }),
+                None => request::Variant::CancelOperation(CancelOperationRequest::default()),
+            };
+            let response = PollNexusTaskQueueResponse {
+                task_token: token.as_bytes().to_vec(),
+                request: Some(Request {
+                    variant: Some(variant),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let task = Task {
+                inflight: InFlight::nexus(&response, LONG, Duration::ZERO),
+                response: Response::Nexus(Box::new(response)),
+            };
+            self.nexus.send(task).unwrap();
         }
 
         async fn worker(&mut self) -> Worker {
@@ -426,7 +541,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_workflow_id_keeps_its_worker() {
-        let mut f = Fixture::new(5, LONG);
+        let mut f = Fixture::new(5, None);
         f.send("w1", "w1 first");
         let mut w1 = f.worker().await;
         assert_eq!(w1.token, "w1 first");
@@ -449,8 +564,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_nexus_operation_goes_to_the_session_of_its_caller() {
+        let mut f = Fixture::serving(&[TaskKind::Activity, TaskKind::Nexus], 5, None);
+        let link = |namespace: &str, id: &str| {
+            format!(
+                "temporal:///namespaces/{namespace}/workflows/{id}/run/history\
+                 ?eventID=5&eventType=NexusOperationScheduled&referenceType=EventReference"
+            )
+        };
+        f.send("w/1", "activity");
+        let mut worker = f.worker().await;
+        f.send_nexus(Some(&link("default", "w%2F1")), "operation");
+        assert_eq!(worker.next().await.unwrap(), "operation");
+
+        // The same ID in another namespace is another workflow, and a cancellation has no link.
+        f.send_nexus(Some(&link("other", "w%2F1")), "other namespace");
+        let other = f.worker().await;
+        assert_eq!(other.token, "other namespace");
+        assert!(other.more.is_some());
+        for link in [Some("https://example.com"), None] {
+            f.send_nexus(link, "no workflow");
+            assert!(f.worker().await.more.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_kind_keeps_the_other_out() {
+        let mut f = Fixture::serving(&[TaskKind::Activity, TaskKind::Nexus], 1, None);
+        f.send("w1", "activity");
+        let w1 = f.worker().await;
+        f.send("w2", "waits");
+        f.assert_no_worker().await;
+        f.send_nexus(None, "nexus");
+        let nexus = f.worker().await;
+        assert_eq!(nexus.token, "nexus");
+        assert!(nexus.room.is_none());
+        // Both places are taken, so the idle session has to go.
+        w1.finish_tasks();
+        let w2 = f.worker().await;
+        assert_eq!(w2.token, "waits");
+        assert!(w2.room.is_some());
+    }
+
+    #[tokio::test]
     async fn at_the_limit_a_new_session_replaces_the_longest_idle() {
-        let mut f = Fixture::new(2, LONG);
+        let mut f = Fixture::new(2, None);
         f.send("w1", "1");
         let w1 = f.worker().await;
         f.send("w2", "2");
@@ -472,7 +630,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_idle_session_ends_and_the_next_task_gets_a_new_one() {
-        let mut f = Fixture::new(5, Duration::from_millis(100));
+        let mut f = Fixture::new(5, Some(Duration::from_millis(100)));
         f.send("w1", "1");
         let mut old = f.worker().await;
         // A busy session does not end.
@@ -488,7 +646,7 @@ mod tests {
 
     #[tokio::test]
     async fn tasks_a_worker_did_not_take_before_it_ended_get_another() {
-        let mut f = Fixture::new(1, LONG);
+        let mut f = Fixture::new(1, None);
         f.send("w1", "1");
         let first = f.worker().await;
         first.finish_tasks();
@@ -506,7 +664,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_lets_every_worker_finish() {
-        let mut f = Fixture::new(5, LONG);
+        let mut f = Fixture::new(5, None);
         f.send("w1", "1");
         let mut worker = f.worker().await;
         f.shutdown.cancel();

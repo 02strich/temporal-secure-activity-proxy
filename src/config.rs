@@ -22,8 +22,8 @@ pub enum Lifecycle {
     Pool,
     /// One process for each task, started when the task arrives.
     PerTask,
-    /// One process for all activities of a workflow ID, started for the first of them and ended
-    /// when none came for a while.
+    /// One process for all tasks of a workflow ID, started for the first of them and kept for the
+    /// next.
     PerSession,
 }
 
@@ -249,8 +249,8 @@ pub struct Config {
     pub max_concurrent_tasks: Option<usize>,
     /// Most processes at once for each of activities and Nexus. Only for [Lifecycle::PerSession].
     pub max_sessions: Option<usize>,
-    /// How long the process of a workflow ID waits for another activity. Only for
-    /// [Lifecycle::PerSession].
+    /// How long the process of a workflow ID waits for another task. Without it there is no limit.
+    /// Only for [Lifecycle::PerSession].
     #[serde(default, deserialize_with = "some_duration")]
     pub session_idle_timeout: Option<Duration>,
 
@@ -305,11 +305,6 @@ impl Config {
 
     pub fn max_sessions(&self) -> usize {
         self.max_sessions.unwrap_or(10)
-    }
-
-    pub fn session_idle_timeout(&self) -> Duration {
-        self.session_idle_timeout
-            .unwrap_or(Duration::from_secs(5 * 60))
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {

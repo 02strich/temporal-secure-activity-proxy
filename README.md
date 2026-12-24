@@ -61,17 +61,18 @@ max_concurrent_tasks = 10
 ```
 
 ```toml
-# A process for each workflow ID, shared by all its activities.
+# A process for each workflow ID, shared by its activities and the Nexus operations it calls.
 lifecycle = "per-session"
 max_sessions = 10
-session_idle_timeout = "5m"
+session_idle_timeout = "5m" # optional
 ```
 
-`per-session` lets activities of a workflow use what earlier ones left in memory or on
-disk, and keeps workflows apart. A session ends when it had no activity for
-`session_idle_timeout`. It also ends early, and its files are lost, when an activity
-runs past its timeout or when more than `max_sessions` workflows need a process. So
-set `max_sessions` to at least the number of workflows active at the same time.
+`per-session` lets tasks of a workflow use what earlier ones left in memory or on disk,
+and keeps workflows apart. The proxy cannot tell when a workflow is done. With
+`session_idle_timeout`, a session ends when it had no task for that long. A session
+also ends, and its files are lost, when a task runs past its timeout or when more than
+`max_sessions` workflows need a process. So set `max_sessions` to at least the number
+of workflows active at the same time.
 Section 2.4 of the [spec](docs/SPEC.md#24-lifecycle--per-session) has the details.
 
 `per-task` keeps tasks apart, but each one pays for starting the worker, and that
@@ -170,9 +171,8 @@ names them.
 A sandbox and its worker take 2 to 3 seconds to start. With `"per-task"`, every task waits for that,
 and it counts against the task's timeouts. With `"pool"`, tasks don't wait, but the
 sandboxes run and cost money as long as the proxy does. With `"per-session"`, only the
-first activity of a workflow ID waits, and the sandbox costs money until
-`session_idle_timeout` after the last. No session outlives the sandbox's `lifetime`, 1h
-by default.
+first task of a workflow ID waits. The sandbox costs money until its `lifetime` ends, 1h
+by default, or until `session_idle_timeout` after the last task if you set that.
 
 `cargo test modal -- --ignored` runs the tests that need a Modal account.
 
@@ -203,7 +203,7 @@ environment variables are passed unless `pass_env` names them.
 
 A sandbox and its worker take 2 to 3 seconds to start with Docker. With `"per-task"`,
 every task waits for that, and it counts against the task's timeouts. With `"pool"`,
-tasks don't wait, and with `"per-session"` only the first activity of a workflow ID does.
+tasks don't wait, and with `"per-session"` only the first task of a workflow ID does.
 
 `cargo test openshell -- --ignored` runs the tests that need a gateway, named in
 `TEST_OPENSHELL_GATEWAY`. `TEST_OPENSHELL_TLS_DIR` is its `tls_dir`, if it needs one.

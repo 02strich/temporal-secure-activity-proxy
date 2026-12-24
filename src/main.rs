@@ -24,7 +24,7 @@ use tasks::TaskKind;
 use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use workflow_sessions::{Job, Limits};
+use workflow_sessions::{Job, Settings};
 
 /// Wait before a pool worker is restarted. Doubles up to the maximum while it keeps failing.
 const MIN_RESTART_DELAY: Duration = Duration::from_millis(500);
@@ -130,17 +130,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             }
         }
         Lifecycle::PerSession => {
-            if ctx.config.activities {
-                runners.spawn(run_sessions(ctx.clone()));
-            }
-            // Nexus tasks have no workflow ID, so each is a session of its own.
-            for _ in 0..if ctx.config.nexus {
-                ctx.config.max_sessions()
-            } else {
-                0
-            } {
-                runners.spawn(run_tasks(ctx.clone(), TaskKind::Nexus));
-            }
+            runners.spawn(run_sessions(ctx.clone()));
         }
     }
     ctx.shutdown.requested().await;
@@ -163,11 +153,17 @@ async fn run_tasks(ctx: Arc<Ctx>, kind: TaskKind) {
     }
 }
 
-/// Runs a worker process for each workflow ID that has activities, until shutdown.
+/// Runs a worker process for each workflow ID that has tasks, until shutdown.
 async fn run_sessions(ctx: Arc<Ctx>) {
-    let limits = Limits {
+    let kinds = [
+        (TaskKind::Activity, ctx.config.activities),
+        (TaskKind::Nexus, ctx.config.nexus),
+    ];
+    let settings = Settings {
+        namespace: ctx.server.namespace.clone(),
+        kinds: kinds.iter().filter(|k| k.1).map(|k| k.0).collect(),
         max_sessions: ctx.config.max_sessions(),
-        idle_timeout: ctx.config.session_idle_timeout(),
+        idle_timeout: ctx.config.session_idle_timeout,
     };
     let run_worker = |mut job: Job| {
         let ctx = ctx.clone();
@@ -178,7 +174,7 @@ async fn run_sessions(ctx: Arc<Ctx>) {
     };
     workflow_sessions::run(
         &ctx.dispatcher,
-        limits,
+        settings,
         ctx.shutdown.requested(),
         run_worker,
     )

@@ -37,7 +37,7 @@ such as `"500ms"`, `"5s"` or `"2m"`.
 | `pool_size`             | `1`                           | Number of worker processes. Only with `lifecycle = "pool"`.                                                              |
 | `max_concurrent_tasks`  | `10`                          | Most tasks at once, for each of activities and Nexus. Only with `lifecycle = "per-task"`.                                |
 | `max_sessions`          | `10`                          | Most worker processes at once, for each of activities and Nexus. Only with `lifecycle = "per-session"`.                  |
-| `session_idle_timeout`  | `"5m"`                        | How long a worker waits for another activity of its workflow ID. Only with `lifecycle = "per-session"`.                  |
+| `session_idle_timeout`  | none                          | How long a worker waits for another task of its workflow ID. No limit without it. Only with `lifecycle = "per-session"`. |
 | `deployment_name`       | none                          | Worker deployment name. Turns worker versioning on (1.3).                                                                |
 | `deployment_version`    | none                          | Build ID of the worker deployment version. Goes together with `deployment_name`.                                         |
 | `activities`            | `true`                        | Serve activity tasks.                                                                                                    |
@@ -108,36 +108,43 @@ The proxy's identity on every request to the server is
 
 ### 2.4 `lifecycle = "per-session"`
 
-1. All activities of a workflow ID go to the same worker process. What they leave in
-   its memory, its private directory and its sandbox is there for the next activity.
-   With a sandbox (2.5), workflows with other IDs cannot see it, except for what is
-   in the `write` paths they share. A new run with the same workflow ID gets the same
-   worker, if that still runs.
-2. The proxy starts the worker when it has received the first activity of a workflow
-   ID. That activity's timeouts include the time to start.
-3. Activities of a workflow that run at the same time run in the same worker at the
-   same time.
-4. A worker that has had no activity for `session_idle_timeout` is sent `Shutdown`,
-   and killed if it still runs `shutdown_grace` later. The proxy does not know when
-   a workflow ends, so its worker also stays for that long.
-5. At most `max_sessions` workers run at once for activities. When that many run and
-   an activity of another workflow ID comes, the proxy kills the worker that was idle
-   for the longest and logs a warning. While all of them have activities, it takes no
-   activity from the server, not even for the workflows they belong to. To keep
-   sessions until their timeout, `max_sessions` must be at least the number of
+1. All activities of a workflow ID go to the same worker process, and so do the Nexus
+   operations the workflow calls. What they leave in its memory, its private directory
+   and its sandbox is there for the next. With a sandbox (2.5), workflows with other
+   IDs cannot see it, except for what is in the `write` paths they share. A new run
+   with the same workflow ID gets the same worker, if that still runs.
+2. The proxy starts the worker when it has received the first task of a workflow ID.
+   That task's timeouts include the time to start.
+3. Tasks of a workflow that run at the same time run in the same worker at the same
+   time.
+4. The proxy does not know when a workflow ends. With `session_idle_timeout`, a worker
+   that has had no task for that long is sent `Shutdown`, and killed if it still runs
+   `shutdown_grace` later. Without it, an idle worker stays until its place is needed
+   (5), its sandbox reaches the end of its `lifetime` (2.8) or the proxy shuts down.
+5. At most `max_sessions` workers run at once for activities and as many for Nexus
+   tasks, so twice that if the proxy serves both. When that many run and a task of
+   another workflow ID comes, the proxy kills the worker that was idle for the longest
+   and logs a warning. While `max_sessions` workers are busy with one kind of task, it
+   takes no more of that kind from the server, not even for the workflows they belong
+   to. For sessions not to end early, `max_sessions` must be at least the number of
    workflows that are active at the same time.
-6. When a worker exits or is killed, what it held is lost. The next activity of that
+6. When a worker exits or is killed, what it held is lost. The next task of that
    workflow ID gets a new worker in an empty sandbox. That goes for a retry after a
    timeout as well (5.5).
-7. While an activity is past its timeout, or less than 500ms before it, the worker
-   gets no others. They wait until it has finished or the worker is killed, and then
-   go to the next. One that times out while it waits is dropped, because the server
-   has already timed it out.
-8. An activity that no workflow started and a Nexus task have no workflow ID. Each
-   gets a worker of its own, as in 2.3. For Nexus, `max_sessions` is a limit of its
-   own.
-9. Sessions belong to one proxy. If several proxies serve the task queue, activities
-   of one workflow ID can go to each of them and so to several workers.
+7. While a task is past its timeout, or less than 500ms before it, the worker gets no
+   others. They wait until it has finished or the worker is killed, and then go to the
+   next. One that times out while it waits is dropped, because the server has already
+   timed it out.
+8. The workflow of a Nexus operation comes from the link to its caller in the task. A
+   workflow in another namespace is another workflow, even with the same ID. The link
+   is as trustworthy as the caller: one that calls the Nexus endpoint directly, not
+   from a workflow, can name any workflow and so get into its session.
+9. A task that names no workflow gets a worker of its own, as in 2.3. That is the case
+   for an activity that no workflow started, for a Nexus operation without such a link
+   and for the cancellation of a Nexus operation, which never has one.
+10. Sessions belong to one proxy, with every sandbox type. If several proxies serve the
+    task queue, tasks of one workflow ID can go to each of them, and each starts a
+    worker in a sandbox of its own.
 
 ### 2.5 Sandbox
 
@@ -241,9 +248,9 @@ Every worker gets one of its own.
    are lost (6). `lifetime` must be at least 120s longer than `startup_timeout` and
    `shutdown_grace` together.
 5. `"per-session"`: `lifetime` is also the most a session can last. `shutdown_grace`
-   and 10s before its end, the worker gets no more activities and has
+   and 10s before its end, the worker gets no more tasks and has
    `shutdown_grace` to finish those it has. Then it is killed, and unfinished ones are
-   lost (6). The next activity gets a new sandbox, without the files of the old one.
+   lost (6). The next task gets a new sandbox, without the files of the old one.
    `lifetime` has the same minimum as for `"pool"`.
 6. If the proxy crashes, Modal ends the sandboxes at their time limit. For
    `"per-task"` that is 10s after the task's deadline and `shutdown_grace` have
@@ -294,7 +301,7 @@ Kubernetes or a virtual machine. Every worker gets one of its own.
    counts against its timeouts, the heartbeat timeout included (5.4). With
    `"modal"`, and with `"openshell"` on Docker, this takes 2 to 3 seconds, and can
    take longer if many start at once. With `"per-session"` this is part of the first
-   activity of a workflow ID.
+   task of a workflow ID.
 
 The rest is only about `"modal"` and `"openshell"`:
 
@@ -308,7 +315,7 @@ The rest is only about `"modal"` and `"openshell"`:
 
 The proxy polls the server itself and hands each task to someone who waits for
 one: in `pool` mode a worker poll, in `per-task` mode a free place for another
-process, and in `per-session` mode a place without activities. Activities and
+process, and in `per-session` mode a place for a session. Activities and
 Nexus are handled separately and by the same rules.
 
 1. A task goes to whoever has waited longest. In `pool` mode that is the oldest

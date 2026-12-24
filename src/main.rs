@@ -178,8 +178,9 @@ async fn run_sessions(ctx: Arc<Ctx>) {
         scope: Uuid::new_v5(&Uuid::nil(), scope.as_bytes()),
         namespace: ctx.server.namespace.clone(),
         kinds: kinds.iter().filter(|k| k.1).map(|k| k.0).collect(),
-        max_sessions: ctx.config.max_sessions(),
-        idle_timeout: ctx.config.session_idle_timeout,
+        max_sessions: config.max_sessions,
+        max_polls: config.max_concurrent_polls,
+        idle_timeout: config.session_idle_timeout,
     };
     let run_worker = |mut job: Job| {
         let ctx = ctx.clone();

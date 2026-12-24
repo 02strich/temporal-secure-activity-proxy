@@ -32,8 +32,10 @@ pub struct Settings {
     pub namespace: String,
     /// The kinds of tasks to serve.
     pub kinds: Vec<TaskKind>,
-    /// Most sessions for each kind.
-    pub max_sessions: usize,
+    /// Most sessions for each kind. Without it there is no limit.
+    pub max_sessions: Option<usize>,
+    /// How many polls of each kind the dispatcher makes at once.
+    pub max_polls: usize,
     /// How long a session waits for another task. Without it there is no limit.
     pub idle_timeout: Option<Duration>,
 }
@@ -115,7 +117,7 @@ pub async fn run<S, F, W>(
     while !(sessions.closed && sessions.workers.is_empty()) {
         if let Some(tx) = &tx {
             for (kind, waiting) in &mut waiting {
-                while *waiting + sessions.busy(*kind) < sessions.settings.max_sessions {
+                while *waiting < sessions.free(*kind) {
                     dispatcher.wait_for_task(*kind, 0, tx);
                     *waiting += 1;
                 }
@@ -154,6 +156,14 @@ where
     F: Fn(Job) -> W,
     W: Future<Output = Option<MoreTasks>> + Send + 'static,
 {
+    /// How many more tasks of a kind to ask for.
+    fn free(&self, kind: TaskKind) -> usize {
+        match self.settings.max_sessions {
+            Some(max) => max.saturating_sub(self.busy(kind)),
+            None => self.settings.max_polls,
+        }
+    }
+
     /// How many places of a kind are taken by sessions.
     fn busy(&self, kind: TaskKind) -> usize {
         self.sessions
@@ -189,10 +199,11 @@ where
     }
 
     fn start(&mut self, workflow: Option<WorkflowKey>, task: Task, place: TaskKind) {
-        let places = self.settings.kinds.len() * self.settings.max_sessions;
-        let room = (self.sessions.len() >= places)
-            .then(|| self.evict())
-            .flatten();
+        let kinds = self.settings.kinds.len();
+        let room = match self.settings.max_sessions {
+            Some(max) if self.sessions.len() >= kinds * max => self.evict(),
+            _ => None,
+        };
         self.last_id += 1;
         let id = self.last_id;
         let (tasks_tx, tasks) = mpsc::unbounded_channel();
@@ -421,15 +432,16 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(max_sessions: usize, idle_timeout: Option<Duration>) -> Self {
+        fn new(max_sessions: impl Into<Option<usize>>, idle_timeout: Option<Duration>) -> Self {
             Self::serving(&[TaskKind::Activity], max_sessions, idle_timeout)
         }
 
         fn serving(
             kinds: &[TaskKind],
-            max_sessions: usize,
+            max_sessions: impl Into<Option<usize>>,
             idle_timeout: Option<Duration>,
         ) -> Self {
+            let max_sessions = max_sessions.into();
             let (activities, activities_rx) = mpsc::unbounded_channel();
             let (nexus, nexus_rx) = mpsc::unbounded_channel();
             let kinds = kinds.to_vec();
@@ -447,6 +459,7 @@ mod tests {
                     namespace: "default".to_string(),
                     kinds,
                     max_sessions,
+                    max_polls: 5,
                     idle_timeout,
                 };
                 let run_worker = |job: Job| {
@@ -631,6 +644,20 @@ mod tests {
         assert!(!room.is_cancelled());
         w2.exit();
         soon(room.cancelled()).await;
+    }
+
+    #[tokio::test]
+    async fn without_a_limit_no_session_is_replaced() {
+        let mut f = Fixture::new(None, None);
+        let mut workers = Vec::new();
+        // More than there are polls at once, and all of them busy.
+        for i in 0..20 {
+            f.send(&format!("workflow {i}"), &format!("task {i}"));
+            workers.push(f.worker().await);
+        }
+        assert!(workers.iter().all(|w| w.room.is_none()));
+        f.send("workflow 0", "more");
+        assert_eq!(workers[0].next().await.unwrap(), "more");
     }
 
     #[tokio::test]

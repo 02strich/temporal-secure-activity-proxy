@@ -247,7 +247,8 @@ pub struct Config {
     /// Most tasks, and so processes, at once for each of activities and Nexus. Only for
     /// [Lifecycle::PerTask].
     pub max_concurrent_tasks: Option<usize>,
-    /// Most processes at once for each of activities and Nexus. Only for [Lifecycle::PerSession].
+    /// Most processes at once for each of activities and Nexus. Without it there is no limit. Only
+    /// for [Lifecycle::PerSession].
     pub max_sessions: Option<usize>,
     /// How long the process of a workflow ID waits for another task. Without it there is no limit.
     /// Only for [Lifecycle::PerSession].
@@ -308,10 +309,6 @@ impl Config {
         self.max_concurrent_tasks.unwrap_or(10)
     }
 
-    pub fn max_sessions(&self) -> usize {
-        self.max_sessions.unwrap_or(10)
-    }
-
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -365,7 +362,7 @@ impl Config {
             ("max_concurrent_polls", config.max_concurrent_polls),
             ("pool_size", config.pool_size()),
             ("max_concurrent_tasks", config.max_concurrent_tasks()),
-            ("max_sessions", config.max_sessions()),
+            ("max_sessions", config.max_sessions.unwrap_or(1)),
         ] {
             ensure!(value > 0, "{name} must be at least 1");
         }
@@ -484,6 +481,7 @@ mod tests {
                 "lifecycle = \"per-session\"\nmax_concurrent_tasks = 3",
                 None,
             ),
+            ("lifecycle = \"per-session\"", Some(Lifecycle::PerSession)),
             ("lifecycle = \"per-session\"\nmax_sessions = 0", None),
             ("max_sessions = 3", None),
             (

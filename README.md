@@ -63,20 +63,25 @@ max_concurrent_tasks = 10
 ```toml
 # A process for each workflow ID, shared by its activities and the Nexus operations it calls.
 lifecycle = "per-session"
-max_sessions = 10
 session_idle_timeout = "5m" # optional
+max_sessions = 10 # optional, for local sandboxes or none
 ```
 
 `per-session` lets tasks of a workflow use what earlier ones left in memory or on disk,
 and keeps workflows apart. The proxy cannot tell when a workflow is done. With
 `session_idle_timeout`, a session ends when it had no task for that long. A session
-also ends, and its files are lost, when a task runs past its timeout or when more than
-`max_sessions` workflows need a process. So set `max_sessions` to at least the number
-of workflows active at the same time.
+also ends, and its files are lost, when a task runs past its timeout.
+
+`max_sessions` protects the proxy's machine: when more workflows need a process, the
+session that was idle for the longest ends. So set it to at least the number of
+workflows active at the same time. It is only expected to work correctly with local
+sandboxes or without one, because each proxy counts only its own sessions. With neither
+of the two settings, sessions stay until the proxy exits, or on Modal until the
+sandbox's `lifetime` ends.
 
 Several proxies can serve the same task queue. On Modal and OpenShell their workers for
 one workflow ID share a sandbox, and so its files. With the other sandbox types, and
-without one, each proxy has its own. `max_sessions` counts for each proxy.
+without one, each proxy has its own.
 Section 2.4 of the [spec](docs/SPEC.md#24-lifecycle--per-session) has the details.
 
 `per-task` keeps tasks apart, but each one pays for starting the worker, and that

@@ -36,7 +36,7 @@ such as `"500ms"`, `"5s"` or `"2m"`.
 | `lifecycle`             | `"pool"`                      | `"pool"`: long-lived worker processes (2.2). `"per-task"`: one for each task (2.3). `"per-session"`: one for each workflow ID (2.4). |
 | `pool_size`             | `1`                           | Number of worker processes. Only with `lifecycle = "pool"`.                                                              |
 | `max_concurrent_tasks`  | `10`                          | Most tasks at once, for each of activities and Nexus. Only with `lifecycle = "per-task"`.                                |
-| `max_sessions`          | `10`                          | Most worker processes at once, for each of activities and Nexus. Only with `lifecycle = "per-session"`.                  |
+| `max_sessions`          | none                          | Most worker processes at once, for each of activities and Nexus. No limit without it. Meant for local sandboxes or none (2.4). Only with `lifecycle = "per-session"`. |
 | `session_idle_timeout`  | none                          | How long a worker waits for another task of its workflow ID. No limit without it. Only with `lifecycle = "per-session"`. |
 | `deployment_name`       | none                          | Worker deployment name. Turns worker versioning on (1.3).                                                                |
 | `deployment_version`    | none                          | Build ID of the worker deployment version. Goes together with `deployment_name`.                                         |
@@ -121,8 +121,11 @@ The proxy's identity on every request to the server is
    that has had no task for that long is sent `Shutdown`, and killed if it still runs
    `shutdown_grace` later. Without it, an idle worker stays until its place is needed
    (5), its sandbox reaches the end of its `lifetime` (2.8) or the proxy shuts down.
-5. At most `max_sessions` workers run at once for activities and as many for Nexus
-   tasks, so twice that if the proxy serves both. When that many run and a task of
+   Without `max_sessions` either, nothing else ends the workers of finished workflows,
+   so set at least one of the two, except on `"modal"`.
+5. `max_sessions` is optional and protects the proxy's machine. Without it, every
+   workflow ID gets a worker, however many there are. With it, at most that many
+   workers run at once for activities and as many for Nexus tasks, so twice that if the proxy serves both. When that many run and a task of
    another workflow ID comes, the proxy kills the worker that was idle for the longest
    and logs a warning. While `max_sessions` workers are busy with one kind of task, it
    takes no more of that kind from the server, not even for the workflows they belong
@@ -153,9 +156,13 @@ The proxy's identity on every request to the server is
     creates it, and the last whose worker exits or is killed ends it. So a worker that
     is killed, for example after a timeout, takes the files with it only if no other
     proxy has one in the sandbox. The workers can see each other's files and processes.
-12. `max_sessions` counts for each proxy alone, and the workers in a shared sandbox
-    count for each of their proxies. A proxy whose places are all busy leaves tasks on
-    the task queue for the others.
+12. **`max_sessions` is only expected to work correctly with local sandboxes
+    (`"sandbox-exec"` and `"bubblewrap"`) or without a sandbox.** Each proxy counts only
+    its own workers. With several proxies on `"modal"` or `"openshell"` it does not limit
+    the number of sandboxes: three proxies can have three times as many, and a sandbox
+    they share counts for each of them. A proxy that ends an idle session to make room
+    does not end the sandbox while another proxy uses it. Use `session_idle_timeout`
+    there instead.
 
 ### 2.5 Sandbox
 

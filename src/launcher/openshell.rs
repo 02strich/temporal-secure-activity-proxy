@@ -1,0 +1,567 @@
+//! Runs workers in sandboxes of OpenShell, whose gateway starts them with Docker, Podman, Kubernetes
+//! or as virtual machines. Every worker gets a sandbox of its own, which is deleted with the worker.
+//! OpenShell has no time limit for sandboxes. If the proxy crashes it ends the workers, but their
+//! sandboxes stay.
+
+use super::{
+    BoxFuture, Launched, Launcher, Program,
+    remote::{self, STEP_TIMEOUT},
+};
+use crate::config::{Destination, OpenShellConfig};
+use anyhow::{Context, anyhow, bail, ensure};
+use openshell_sdk::{
+    AuthConfig, ClientConfig, ClientIdentity, DeleteOptions, OpenShellClient, SdkError,
+    raw::proto::{
+        CreateSandboxRequest, ExecSandboxEvent, ExecSandboxInput, ExecSandboxRequest,
+        FilesystemPolicy, LandlockPolicy, NetworkBinary, NetworkEndpoint, NetworkPolicyRule,
+        NetworkTlsMode, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec, SandboxTemplate,
+        WatchSandboxRequest, WorkspaceSelector, exec_sandbox_event, exec_sandbox_input,
+        sandbox_stream_event, workspace_selector,
+    },
+};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, duplex},
+    time::timeout,
+};
+use tokio_stream::StreamExt;
+use tokio_util::io::ReaderStream;
+use tonic::{Status, Streaming};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+/// Set for the proxy to sign in with a token.
+const TOKEN_VAR: &str = "OPENSHELL_TOKEN";
+/// Every sandbox of a proxy has this label, to find those that a crash left behind.
+const LABEL: (&str, &str) = ("managed-by", "temporal-secure-activity-proxy");
+/// Runs the worker. When it is gone, everything started since is killed, because that could keep its
+/// output open. One by one: OpenShell does not let a process signal a group.
+///
+/// The worker gets its input through descriptor 3, because a shell gives a background command an
+/// empty input otherwise.
+const RUN_WORKER: &str = r#"
+exec 3<&0
+"$@" <&3 3<&- &
+exec <&- 3<&-
+wait $!
+code=$?
+for process in /proc/[0-9]*; do
+  id=${process#/proc/}
+  [ "$id" -gt "$$" ] && kill -s KILL "$id" 2>/dev/null
+done
+exit $code
+"#;
+
+/// Input is sent to the gateway in messages of at most this size.
+const CHUNK: usize = 256 * 1024;
+
+pub struct OpenShellLauncher {
+    command: Vec<String>,
+    gateway: Arc<Gateway>,
+}
+
+/// What it takes to create a sandbox.
+struct Gateway {
+    client: OpenShellClient,
+    env: HashMap<String, String>,
+    config: OpenShellConfig,
+}
+
+impl OpenShellLauncher {
+    /// Connects to the gateway and runs a command in a sandbox, to find out now whether everything
+    /// is in place.
+    pub async fn connect(program: Program, config: OpenShellConfig) -> anyhow::Result<Self> {
+        let client = OpenShellClient::connect(client_config(&config)?)
+            .await
+            .with_context(|| {
+                format!("no connection to the OpenShell gateway {}", config.gateway)
+            })?;
+        let gateway = Arc::new(Gateway {
+            client,
+            env: remote::env(&program)?,
+            config,
+        });
+        let probe = vec!["true".to_string()];
+        let mut probe = gateway.clone().start(probe).await?;
+        let status = timeout(STEP_TIMEOUT, probe.worker.wait())
+            .await
+            .context("the OpenShell sandbox does not respond")??;
+        ensure!(
+            status.success(),
+            "the OpenShell sandbox does not work ({status}), see the output above"
+        );
+        Ok(Self {
+            command: program.command,
+            gateway,
+        })
+    }
+}
+
+/// How to reach the gateway and sign in to it.
+fn client_config(config: &OpenShellConfig) -> anyhow::Result<ClientConfig> {
+    let mut client = ClientConfig::new(&config.gateway);
+    if let Some(dir) = &config.tls_dir {
+        client.ca_cert = Some(read(&dir.join("ca.crt"))?);
+        let certificate = dir.join("tls.crt");
+        if certificate.exists() {
+            let key = read(&dir.join("tls.key"))?;
+            client.client_identity = Some(ClientIdentity::new(read(&certificate)?, key));
+        }
+    }
+    if let Ok(token) = std::env::var(TOKEN_VAR) {
+        ensure!(
+            config.gateway.starts_with("https://"),
+            "{TOKEN_VAR} is set, but would go unencrypted to {}",
+            config.gateway
+        );
+        client.auth = Some(AuthConfig::oidc(token));
+    }
+    Ok(client)
+}
+
+fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("sandbox: cannot read {}", path.display()))
+}
+
+impl Launcher for OpenShellLauncher {
+    fn launch(&self, _limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
+        // In a task of its own, so that dropping the future does not cut off a call to the gateway
+        // and lose track of what it started. A worker nobody takes is dropped and so ended.
+        let start = tokio::spawn(self.gateway.clone().start(self.command.clone()));
+        Box::pin(async {
+            start
+                .await
+                .context("starting a worker on OpenShell failed")?
+        })
+    }
+}
+
+impl Gateway {
+    async fn start(self: Arc<Self>, command: Vec<String>) -> anyhow::Result<Launched> {
+        // Chosen here, so that the sandbox can be deleted even if creating it seems to fail.
+        let name = new_name();
+        let (input, worker_input) = duplex(CHUNK);
+        let (worker_output, output) = duplex(CHUNK);
+        let started = async {
+            self.create_sandbox(&name).await?;
+            self.exec(&name, command, worker_input).await
+        };
+        let events = match started.await {
+            Ok(events) => events,
+            Err(e) => {
+                self.end(&name).await;
+                return Err(e);
+            }
+        };
+        let id = name.clone();
+        let serve = serve(events, worker_output);
+        let end = async move { self.end(&name).await };
+        Ok(remote::spawn_task(id, None, (input, output), serve, end))
+    }
+
+    /// Creates a sandbox and waits until it is ready.
+    async fn create_sandbox(&self, name: &str) -> anyhow::Result<()> {
+        let config = &self.config;
+        let request = CreateSandboxRequest {
+            name: name.to_string(),
+            labels: HashMap::from([(LABEL.0.to_string(), LABEL.1.to_string())]),
+            workspace_scope: self.workspace(),
+            spec: Some(SandboxSpec {
+                // Not with the command, which the gateway writes to its log.
+                environment: self.env.clone(),
+                template: Some(SandboxTemplate {
+                    image: config.image.clone(),
+                    resources: Some(resources(config)),
+                    ..Default::default()
+                }),
+                policy: Some(policy(&config.network)),
+                // Without a command it is a shell, which takes 5 seconds to end.
+                command: vec!["sleep".to_string(), "infinity".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut client = self.client.raw_grpc();
+        let ready = async {
+            client.create_sandbox(request).await?;
+            let request = WatchSandboxRequest {
+                sandbox: name.to_string(),
+                follow_status: true,
+                stop_on_terminal: true,
+                workspace_scope: self.workspace(),
+                ..Default::default()
+            };
+            let mut events = client.watch_sandbox(request).await?.into_inner();
+            let mut last = None;
+            while let Some(event) = events.message().await? {
+                if let Some(sandbox_stream_event::Payload::Sandbox(sandbox)) = event.payload {
+                    if phase(&sandbox) == SandboxPhase::Ready {
+                        return Ok(None);
+                    }
+                    last = Some(sandbox);
+                }
+            }
+            Ok::<_, Status>(Some(last.unwrap_or_default()))
+        };
+        let failed = timeout(STEP_TIMEOUT, ready)
+            .await
+            .context("the OpenShell gateway took too long to start a sandbox")?
+            .map_err(|e| anyhow!("could not create an OpenShell sandbox: {}", text(&e)))?;
+        if let Some(sandbox) = failed {
+            let status = sandbox.status.as_ref();
+            let reasons: Vec<_> = status
+                .iter()
+                .flat_map(|status| &status.conditions)
+                .filter(|c| c.status != "True" && !c.message.is_empty())
+                .map(|c| c.message.as_str())
+                .collect();
+            bail!(
+                "an OpenShell sandbox did not start ({}): {}",
+                phase(&sandbox).as_str_name(),
+                reasons.join("; ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Starts the worker in a sandbox that is ready.
+    async fn exec(
+        &self,
+        sandbox: &str,
+        command: Vec<String>,
+        input: impl AsyncRead + Send + 'static,
+    ) -> anyhow::Result<Streaming<ExecSandboxEvent>> {
+        let command = ["sh", "-c", RUN_WORKER, "worker"]
+            .map(String::from)
+            .into_iter()
+            .chain(command)
+            .collect();
+        let start = exec_sandbox_input::Payload::Start(ExecSandboxRequest {
+            sandbox: sandbox.to_string(),
+            command,
+            // A shell's startup files could write to the output.
+            no_login_shell: true,
+            workspace_scope: self.workspace(),
+            ..Default::default()
+        });
+        // The worker's input ends with these messages.
+        let input = ReaderStream::with_capacity(input, CHUNK)
+            .map_while(|chunk| Some(exec_sandbox_input::Payload::Stdin(chunk.ok()?.to_vec())));
+        let messages = tokio_stream::once(start)
+            .chain(input)
+            .map(|payload| ExecSandboxInput {
+                payload: Some(payload),
+            });
+        let mut client = self.client.raw_grpc();
+        let events = timeout(STEP_TIMEOUT, client.exec_sandbox_interactive(messages))
+            .await
+            .context("the OpenShell sandbox does not respond")?
+            .map_err(|e| {
+                let e = text(&e);
+                anyhow!("could not start the worker in the OpenShell sandbox: {e}")
+            })?;
+        Ok(events.into_inner())
+    }
+
+    /// Ends a sandbox and everything in it.
+    async fn end(&self, name: &str) {
+        let error = match timeout(STEP_TIMEOUT, self.delete(name)).await {
+            Ok(Ok(())) => return debug!(sandbox = name, "Deleted the OpenShell sandbox"),
+            Ok(Err(e)) => e.grpc_status().map_or_else(|| e.to_string(), text),
+            Err(_) => "the gateway does not respond".to_string(),
+        };
+        warn!(
+            sandbox = name,
+            error, "Could not delete an OpenShell sandbox, it stays until someone does"
+        );
+    }
+
+    async fn delete(&self, name: &str) -> Result<(), SdkError> {
+        let options = DeleteOptions {
+            allow_missing: true,
+        };
+        let workspace = self.client.workspace(&self.config.workspace);
+        workspace.delete_sandbox(name, options).await?;
+        Ok(())
+    }
+
+    fn workspace(&self) -> Option<WorkspaceSelector> {
+        Some(WorkspaceSelector {
+            selection: Some(workspace_selector::Selection::Workspace(
+                self.config.workspace.clone(),
+            )),
+        })
+    }
+}
+
+/// A name for a sandbox that no other has. OpenShell takes at most 19 characters.
+fn new_name() -> String {
+    format!("w-{:016x}", Uuid::new_v4().as_u64_pair().0)
+}
+
+fn phase(sandbox: &Sandbox) -> SandboxPhase {
+    sandbox
+        .status
+        .as_ref()
+        .map_or_else(Default::default, |s| s.phase())
+}
+
+/// The most a sandbox may use.
+fn resources(config: &OpenShellConfig) -> prost_types::Struct {
+    use prost_types::{Struct, Value, value::Kind};
+    let object = |fields: Vec<(&str, Kind)>| Struct {
+        fields: fields
+            .into_iter()
+            .map(|(name, kind)| (name.to_string(), Value { kind: Some(kind) }))
+            .collect(),
+    };
+    let millicores = (config.cpu * 1000.0).ceil();
+    let limits = object(vec![
+        ("cpu", Kind::StringValue(format!("{millicores}m"))),
+        (
+            "memory",
+            Kind::StringValue(format!("{}Mi", config.memory_mib)),
+        ),
+    ]);
+    object(vec![("limits", Kind::StructValue(limits))])
+}
+
+/// What a worker may do. Always sent, because an image can bring a policy of its own otherwise.
+fn policy(network: &[Destination]) -> SandboxPolicy {
+    let endpoints = network.iter().map(|destination| NetworkEndpoint {
+        host: destination.host.clone(),
+        ports: vec![destination.port.into()],
+        // The gateway would replace the server's certificate with its own.
+        tls: NetworkTlsMode::Skip.into(),
+        ..Default::default()
+    });
+    let rule = NetworkPolicyRule {
+        name: "worker".to_string(),
+        endpoints: endpoints.collect(),
+        // Every program.
+        binaries: vec![NetworkBinary {
+            path: "/**".to_string(),
+        }],
+    };
+    SandboxPolicy {
+        version: 1,
+        filesystem: Some(FilesystemPolicy {
+            include_workdir: true,
+            read_only: vec!["/".to_string()],
+            read_write: vec!["/tmp".to_string(), "/dev/null".to_string()],
+        }),
+        landlock: Some(LandlockPolicy {
+            compatibility: "hard_requirement".to_string(),
+        }),
+        network_policies: match network {
+            [] => HashMap::new(),
+            _ => HashMap::from([("worker".to_string(), rule)]),
+        },
+        ..Default::default()
+    }
+}
+
+/// Carries a worker's output until it exits, then returns its exit code.
+async fn serve(
+    mut events: Streaming<ExecSandboxEvent>,
+    mut output: impl AsyncWrite + Unpin,
+) -> Result<i32, String> {
+    use exec_sandbox_event::Payload;
+    let mut errors = tokio::io::stderr();
+    loop {
+        let event = events
+            .message()
+            .await
+            .map_err(|e| format!("lost the connection to the OpenShell sandbox: {}", text(&e)))?
+            .ok_or("the OpenShell gateway did not say how the worker ended")?;
+        // Writing fails if nobody reads any more. The rest is still taken, to see the worker end.
+        match event.payload {
+            Some(Payload::Stdout(chunk)) => {
+                let _ = output.write_all(&chunk.data).await;
+            }
+            Some(Payload::Stderr(chunk)) => {
+                let _ = errors.write_all(&chunk.data).await;
+                let _ = errors.flush().await;
+            }
+            Some(Payload::Exit(exit)) => return Ok(exit.exit_code),
+            None => {}
+        }
+    }
+}
+
+/// What the gateway says about an error, without the metadata that comes with it.
+fn text(status: &Status) -> String {
+    format!("{} ({:?})", status.message(), status.code())
+}
+
+/// These need an OpenShell gateway that can get the image `debian:trixie-slim`. Its URL is in
+/// `TEST_OPENSHELL_GATEWAY` and, if it has them, the directory with its certificates in
+/// `TEST_OPENSHELL_TLS_DIR`. Run with `cargo test openshell -- --ignored`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::AsyncReadExt, time::sleep};
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// A launcher whose workers run a script.
+    async fn connect(script: &str, network: &[&str]) -> OpenShellLauncher {
+        let program = Program {
+            command: ["bash", "-c", script].map(String::from).to_vec(),
+            env: vec![("PASSED".to_string(), "a 'value'".into())],
+        };
+        let config = OpenShellConfig {
+            gateway: std::env::var("TEST_OPENSHELL_GATEWAY").expect("TEST_OPENSHELL_GATEWAY"),
+            tls_dir: std::env::var_os("TEST_OPENSHELL_TLS_DIR").map(Into::into),
+            workspace: "default".to_string(),
+            image: "debian:trixie-slim".to_string(),
+            cpu: 0.5,
+            memory_mib: 256,
+            network: network
+                .iter()
+                .map(|destination| {
+                    let (host, port) = destination.rsplit_once(':').unwrap();
+                    Destination {
+                        host: host.to_string(),
+                        port: port.parse().unwrap(),
+                    }
+                })
+                .collect(),
+        };
+        OpenShellLauncher::connect(program, config).await.unwrap()
+    }
+
+    async fn soon<T>(what: impl Future<Output = T>) -> T {
+        timeout(Duration::from_secs(30), what)
+            .await
+            .expect("should not take this long")
+    }
+
+    async fn line(launched: &mut Launched) -> String {
+        let mut line = Vec::new();
+        loop {
+            match soon(launched.output.read_u8()).await.unwrap() {
+                b'\n' => return String::from_utf8(line).unwrap(),
+                byte => line.push(byte),
+            }
+        }
+    }
+
+    async fn all_output(launcher: &OpenShellLauncher) -> String {
+        let mut launched = launcher.launch(Some(MINUTE)).await.unwrap();
+        let mut output = String::new();
+        soon(launched.output.read_to_string(&mut output))
+            .await
+            .unwrap();
+        soon(launched.worker.wait()).await.unwrap();
+        output
+    }
+
+    /// Whether the gateway has deleted a sandbox, or does so soon.
+    async fn is_gone(launcher: &OpenShellLauncher, id: &str) -> bool {
+        for _ in 0..20 {
+            let request = WatchSandboxRequest {
+                sandbox: id.to_string(),
+                follow_status: true,
+                stop_on_terminal: true,
+                workspace_scope: launcher.gateway.workspace(),
+                ..Default::default()
+            };
+            let watched = launcher
+                .gateway
+                .client
+                .raw_grpc()
+                .watch_sandbox(request)
+                .await;
+            if watched.is_err_and(|e| e.code() == tonic::Code::NotFound) {
+                return true;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OpenShell"]
+    async fn worker_talks_over_its_streams_and_exits_when_input_closes() {
+        let launcher = connect("echo $PASSED; cat; exit 3", &[]).await;
+        let mut launched = launcher.launch(Some(MINUTE)).await.unwrap();
+        assert_eq!(line(&mut launched).await, "a 'value'");
+        let sent: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
+        let mut received = Vec::new();
+        let send = async {
+            launched.input.write_all(&sent).await.unwrap();
+            drop(launched.input);
+        };
+        soon(async { tokio::join!(send, launched.output.read_to_end(&mut received)) })
+            .await
+            .1
+            .unwrap();
+        assert!(received == sent, "{} bytes came back", received.len());
+        assert_eq!(soon(launched.worker.wait()).await.unwrap().code(), Some(3));
+        soon(launched.worker.kill()).await.unwrap();
+        assert!(is_gone(&launcher, &launched.id).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OpenShell"]
+    async fn what_a_worker_started_ends_with_it() {
+        // The background process holds the output open.
+        let launcher = connect("sleep 600 & setsid sleep 600 & echo started", &[]).await;
+        let mut launched = launcher.launch(Some(MINUTE)).await.unwrap();
+        assert_eq!(line(&mut launched).await, "started");
+        assert!(soon(launched.worker.wait()).await.unwrap().success());
+        assert!(is_gone(&launcher, &launched.id).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OpenShell"]
+    async fn workers_are_apart_and_end_when_killed_or_dropped() {
+        // Fills its output, which nobody reads, once it has said what it found.
+        let script = "ls /tmp | wc -l; echo x > /tmp/file; read; exec cat /dev/zero";
+        let launcher = connect(script, &[]).await;
+        let mut other = launcher.launch(None).await.unwrap();
+        assert_eq!(line(&mut other).await, "0");
+        for kill in [true, false] {
+            let mut launched = launcher.launch(None).await.unwrap();
+            assert_eq!(line(&mut launched).await, "0");
+            launched.input.write_all(b"\n").await.unwrap();
+            sleep(Duration::from_secs(2)).await;
+            if kill {
+                soon(launched.worker.kill()).await.unwrap();
+                assert!(!soon(launched.worker.wait()).await.unwrap().success());
+            } else {
+                drop(launched.worker);
+            }
+            assert!(is_gone(&launcher, &launched.id).await);
+        }
+        assert!(
+            timeout(Duration::from_secs(1), other.worker.wait())
+                .await
+                .is_err()
+        );
+        soon(other.worker.kill()).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OpenShell"]
+    async fn worker_can_write_only_to_its_own_directories() {
+        let script = "for d in /tmp . /etc /usr/bin /dev/shm; do
+              (echo x > $d/new) 2>/dev/null && echo $d
+            done; id -u | grep -qx 0 && echo root; exit 0";
+        let launcher = connect(script, &[]).await;
+        assert_eq!(all_output(&launcher).await, "/tmp\n.\n");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OpenShell"]
+    async fn network_opens_only_the_listed_destinations() {
+        let script = "for host in pypi.org github.com; do
+              (exec 3<>/dev/tcp/$host/443) 2>/dev/null && echo $host
+            done; exit 0";
+        for (network, want) in [(&[][..], ""), (&["pypi.org:443"], "pypi.org\n")] {
+            let launcher = connect(script, network).await;
+            assert_eq!(all_output(&launcher).await, want);
+        }
+    }
+}

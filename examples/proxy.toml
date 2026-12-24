@@ -13,3 +13,10 @@ timeout_grace = "2s"
 # type = "modal"
 # app = "my-workers"
 # image = "docker.io/acme/worker:1"
+
+# Or runs it on an OpenShell gateway, from an image that has it.
+# [sandbox]
+# type = "openshell"
+# gateway = "https://localhost:17670"
+# tls_dir = "/path/to/certificates"
+# image = "docker.io/acme/worker:1"

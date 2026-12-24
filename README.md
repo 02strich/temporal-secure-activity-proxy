@@ -1,9 +1,9 @@
 # temporal-secure-activity-proxy
 
 Runs an untrusted Temporal activity and Nexus worker in child processes, or in a
-sandbox on Modal, with no server connection of their own. The proxy polls Temporal for tasks and dispatches
-them to the worker over the worker's stdin and stdout, using the sdk-rust stdio
-protocol (`arch_docs/stdio_worker.md` in sdk-rust). It keeps the worker to the
+sandbox on Modal or OpenShell, with no server connection of their own. The proxy
+polls Temporal for tasks and dispatches them to the worker over the worker's stdin
+and stdout, using the sdk-rust stdio protocol (`arch_docs/stdio_worker.md` in sdk-rust). It keeps the worker to the
 tasks it was given, kills it when a task runs past its timeout, and restarts it.
 
 [docs/SPEC.md](docs/SPEC.md) describes the behavior in full.
@@ -15,7 +15,7 @@ tasks it was given, kills it when a task runs past its timeout, and restarts it.
 
 Needs `protoc`. The sdk-rust crates come from the `stdioworker` branch of
 `https://github.com/02strich/temporalio-sdk-rust.git`, which has the stdio
-protocol.
+protocol. OpenShell's SDK also comes from its Git repository.
 
 ```sh
 cargo build --release
@@ -90,8 +90,9 @@ required, the proxy does not choose for you:
 | `"sandbox-exec"` | on this machine, macOS                      | nothing, macOS has it                            |
 | `"bubblewrap"`   | on this machine, Linux                      | `bwrap` and permission to create user namespaces |
 | `"modal"`        | in the cloud, on [Modal](https://modal.com) | a Modal account and an image with the worker     |
+| `"openshell"`    | where the [OpenShell](https://github.com/ai-openshell/openshell) gateway runs them | a running gateway and an image with the worker |
 
-Sections 2.4 to 2.7 of the [spec](docs/SPEC.md#24-sandbox) have all settings.
+Sections 2.4 to 2.9 of the [spec](docs/SPEC.md#24-sandbox) have all settings.
 
 ### `sandbox-exec`
 
@@ -155,7 +156,38 @@ A sandbox and its worker take 2 to 3 seconds to start. With `"per-task"`, every 
 and it counts against the task's timeouts. With `"pool"`, tasks don't wait, but the
 sandboxes run and cost money as long as the proxy does.
 
-`cargo test -- --ignored` runs the tests that need a Modal account.
+`cargo test modal -- --ignored` runs the tests that need a Modal account.
+
+### `openshell`
+
+The worker can use only what is in its image, write only to its working directory and
+`/tmp`, and connect only to the destinations you list. Each worker gets a sandbox of
+its own from an OpenShell gateway, and with `lifecycle = "per-task"` so does each task:
+
+```toml
+task_queue = "untrusted"
+command = ["python", "-u", "/srv/worker.py"]
+lifecycle = "per-task"
+
+[sandbox]
+type = "openshell"
+gateway = "https://localhost:17670"
+tls_dir = "/home/me/.config/openshell/gateways/openshell/mtls"
+image = "docker.io/acme/worker:1"
+network = [] # or e.g. ["api.example.com:443"]
+```
+
+`tls_dir` has the certificates for the gateway, in the files the `openshell` command
+keeps for each gateway. For a gateway that wants a token, set `OPENSHELL_TOKEN` for
+the proxy. The image needs the worker, `sh`, `sleep` and a user other than root. No
+environment variables are passed unless `pass_env` names them.
+
+A sandbox and its worker take 2 to 3 seconds to start with Docker. With `"per-task"`,
+every task waits for that, and it counts against the task's timeouts. With `"pool"`,
+tasks don't wait.
+
+`cargo test openshell -- --ignored` runs the tests that need a gateway, named in
+`TEST_OPENSHELL_GATEWAY`. `TEST_OPENSHELL_TLS_DIR` is its `tls_dir`, if it needs one.
 
 ## Python worker
 

@@ -203,7 +203,7 @@ impl Gateway {
         let id = name.clone();
         let serve = serve(events, worker_output);
         let end = async move { self.end(&name).await };
-        Ok(remote::look_after(id, ends_at, (input, output), serve, end))
+        Ok(remote::spawn_task(id, ends_at, (input, output), serve, end))
     }
 
     /// Creates a sandbox that ends after `lifetime`, and waits until it is ready.

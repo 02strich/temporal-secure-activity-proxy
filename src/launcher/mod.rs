@@ -11,8 +11,8 @@ mod remote;
 mod sandbox_exec;
 
 use self::modal::ModalLauncher;
-use crate::config::{Config, SandboxConfig};
-use anyhow::{Context, bail, ensure};
+use crate::config::{Config, LocalSandbox, SandboxConfig};
+use anyhow::{Context, ensure};
 use bubblewrap::BubblewrapLauncher;
 use openshell::OpenShellLauncher;
 use process::ProcessLauncher;
@@ -83,58 +83,53 @@ pub async fn from_config(config: &Config) -> anyhow::Result<Arc<dyn Launcher>> {
             .filter_map(|name| Some((name.clone(), std::env::var_os(name)?)))
             .collect(),
     };
-    // These try themselves out when they connect.
-    match &config.sandbox {
+    Ok(match &config.sandbox {
+        None => Arc::new(ProcessLauncher(worker)),
+        Some(SandboxConfig::SandboxExec(sandbox)) => {
+            Arc::new(local(worker, sandbox, SandboxExecLauncher::new).await?)
+        }
+        Some(SandboxConfig::Bubblewrap(sandbox)) => {
+            let new = |program, sandbox| Ok(BubblewrapLauncher::new(program, sandbox));
+            Arc::new(local(worker, sandbox, new).await?)
+        }
+        // These try themselves out when they connect.
         Some(SandboxConfig::Modal(modal)) => {
-            let launcher = ModalLauncher::connect(worker, modal.clone()).await?;
-            return Ok(Arc::new(launcher));
+            Arc::new(ModalLauncher::connect(worker, modal.clone()).await?)
         }
         Some(SandboxConfig::Openshell(openshell)) => {
-            let launcher = OpenShellLauncher::connect(worker, openshell.clone()).await?;
-            return Ok(Arc::new(launcher));
+            Arc::new(OpenShellLauncher::connect(worker, openshell.clone()).await?)
         }
-        _ => {}
-    }
-    if config.sandbox.is_some() {
-        // For example, some Linux systems do not let users create namespaces.
-        let probe = Program {
-            command: vec!["/usr/bin/true".to_string()],
-            env: worker.env.clone(),
-        };
-        let mut launched = create(config, probe)?.launch(None).await?;
-        let status = launched.worker.wait().await?;
-        ensure!(
-            status.success(),
-            "the sandbox does not work on this system ({status}), see the output above"
-        );
-    }
-    create(config, worker)
+    })
 }
 
-/// A launcher for this machine.
-fn create(config: &Config, program: Program) -> anyhow::Result<Arc<dyn Launcher>> {
-    let local = match &config.sandbox {
-        None => return Ok(Arc::new(ProcessLauncher(program))),
-        Some(SandboxConfig::SandboxExec(local) | SandboxConfig::Bubblewrap(local)) => local.clone(),
-        Some(SandboxConfig::Modal(_) | SandboxConfig::Openshell(_)) => {
-            bail!("this sandbox does not run workers on this machine")
-        }
-    };
+/// A launcher for a sandbox on this machine, after trying the sandbox out. For example, some Linux
+/// systems do not let users create namespaces.
+async fn local<L: Launcher>(
+    worker: Program,
+    sandbox: &LocalSandbox,
+    new: impl Fn(Program, LocalSandbox) -> anyhow::Result<L>,
+) -> anyhow::Result<L> {
     // Found now rather than by each worker, which would only see that something is missing.
-    for path in local.read.iter().chain(&local.write) {
+    for path in sandbox.read.iter().chain(&sandbox.write) {
         path.metadata()
             .with_context(|| format!("sandbox: cannot use {}", path.display()))?;
     }
-    Ok(match &config.sandbox {
-        Some(SandboxConfig::SandboxExec(_)) => Arc::new(SandboxExecLauncher::new(program, local)?),
-        _ => Arc::new(BubblewrapLauncher::new(program, local)),
-    })
+    let probe = Program {
+        command: vec!["/usr/bin/true".to_string()],
+        env: worker.env.clone(),
+    };
+    let mut launched = new(probe, sandbox.clone())?.launch(None).await?;
+    let status = launched.worker.wait().await?;
+    ensure!(
+        status.success(),
+        "the sandbox does not work on this system ({status}), see the output above"
+    );
+    new(worker, sandbox.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::LocalSandbox;
     use std::path::PathBuf;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},

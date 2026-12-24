@@ -92,7 +92,7 @@ required, the proxy does not choose for you:
 | `"modal"`        | in the cloud, on [Modal](https://modal.com) | a Modal account and an image with the worker     |
 | `"openshell"`    | where the [OpenShell](https://github.com/ai-openshell/openshell) gateway runs them | a running gateway and an image with the worker |
 
-Sections 2.4 to 2.8 of the [spec](docs/SPEC.md#24-sandbox) have all settings.
+Sections 2.4 to 2.9 of the [spec](docs/SPEC.md#24-sandbox) have all settings.
 
 ### `sandbox-exec`
 

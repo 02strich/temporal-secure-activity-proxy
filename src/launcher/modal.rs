@@ -134,7 +134,7 @@ impl Account {
                 .map_err(|e| format!("lost the connection to the Modal sandbox: {e}"))
         };
         let end = async move { end(&sandbox).await };
-        Ok(remote::look_after(id, ends_at, (input, output), serve, end))
+        Ok(remote::spawn_task(id, ends_at, (input, output), serve, end))
     }
 
     async fn create_sandbox(&self, lifetime: Duration) -> anyhow::Result<Sandbox> {

@@ -1,5 +1,5 @@
-//! What the launchers for other machines have in common: a task of the proxy looks after each
-//! worker, carries its streams, and ends the sandbox it runs in.
+//! What the launchers for other machines have in common: for each worker, a
+//! background task of the proxy carries its streams and ends the sandbox it runs in.
 
 use super::{BoxFuture, Launched, Program, RunningWorker};
 use anyhow::bail;
@@ -35,13 +35,13 @@ pub fn env(program: &Program) -> anyhow::Result<HashMap<String, String>> {
         .collect()
 }
 
-/// Looks after a worker that was just started in the sandbox `id`, and hands it out with the
-/// proxy's ends of its `streams`.
+/// Spawns the background task of a worker that was just started in the sandbox `id`. The task runs
+/// `serve` until that is done or the worker is to be killed, and then `end`.
 ///
-/// `serve` carries the streams and returns the worker's exit code, or how the connection to it was
-/// lost. `end` ends the sandbox and everything in it. It runs when `serve` is done or the worker is
-/// to be killed.
-pub fn look_after(
+/// `serve` carries the worker's streams and returns its exit code, or how the connection to it was
+/// lost. `end` ends the sandbox and everything in it. `input` and `output` are the proxy's ends of
+/// the streams.
+pub fn spawn_task(
     id: String,
     ends_at: Instant,
     (input, output): (DuplexStream, DuplexStream),
@@ -83,7 +83,9 @@ impl RunningWorker for RemoteWorker {
             match self.ended.wait_for(Option::is_some).await.as_deref() {
                 Ok(Some(Ok(status))) => Ok(*status),
                 Ok(Some(Err(e))) => Err(io::Error::other(e.clone())),
-                _ => Err(io::Error::other("nobody looks after the worker any more")),
+                _ => Err(io::Error::other(
+                    "the background task of the worker is gone",
+                )),
             }
         })
     }

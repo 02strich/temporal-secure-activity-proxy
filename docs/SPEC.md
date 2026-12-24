@@ -145,6 +145,9 @@ The proxy's identity on every request to the server is
 10. Sessions belong to one proxy, with every sandbox type. If several proxies serve the
     task queue, tasks of one workflow ID can go to each of them, and each starts a
     worker in a sandbox of its own.
+    `max_sessions` counts for each proxy alone, on `"modal"` and `"openshell"` too: three
+    proxies can have three times as many sandboxes. A proxy whose places are all busy
+    leaves tasks on the task queue for the others.
 
 ### 2.5 Sandbox
 

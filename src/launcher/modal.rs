@@ -4,7 +4,7 @@
 
 use super::{
     BoxFuture, Launched, Launcher, Program,
-    remote::{self, PROBE_LIMIT, STEP_TIMEOUT},
+    remote::{self, STEP_TIMEOUT},
 };
 use crate::config::ModalConfig;
 use anyhow::{Context, bail};
@@ -34,6 +34,9 @@ kill -s KILL -- "-$!" 2>/dev/null
 exit $code
 "#;
 
+const PROBE_LIMIT: Duration = Duration::from_secs(120);
+/// Modal ends a sandbox this much later than the proxy should have.
+const LIMIT_MARGIN: Duration = Duration::from_secs(10);
 /// How long the output may stay open after the input failed. It ends too if the worker exited.
 const INPUT_FAILED_TIMEOUT: Duration = Duration::from_secs(5);
 /// Input is sent to Modal in messages of at most this size.
@@ -114,8 +117,13 @@ impl Account {
         command: Vec<String>,
         limit: Option<Duration>,
     ) -> anyhow::Result<Launched> {
-        let lifetime =
-            remote::lifetime(limit, self.config.lifetime()).min(ModalConfig::MAX_LIFETIME);
+        let lifetime = match limit {
+            // In whole seconds, as Modal wants it.
+            Some(limit) => {
+                Duration::from_secs((limit + LIMIT_MARGIN).as_secs()).min(ModalConfig::MAX_LIFETIME)
+            }
+            None => self.config.lifetime(),
+        };
         let ends_at = Instant::now() + lifetime;
         let sandbox = self.create_sandbox(lifetime).await?;
         let process = match self.exec(&sandbox, command).await {
@@ -134,7 +142,13 @@ impl Account {
                 .map_err(|e| format!("lost the connection to the Modal sandbox: {e}"))
         };
         let end = async move { end(&sandbox).await };
-        Ok(remote::spawn_task(id, ends_at, (input, output), serve, end))
+        Ok(remote::spawn_task(
+            id,
+            Some(ends_at),
+            (input, output),
+            serve,
+            end,
+        ))
     }
 
     async fn create_sandbox(&self, lifetime: Duration) -> anyhow::Result<Sandbox> {

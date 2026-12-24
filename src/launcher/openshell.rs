@@ -1,25 +1,26 @@
 //! Runs workers in sandboxes of OpenShell, whose gateway starts them with Docker, Podman, Kubernetes
 //! or as virtual machines. Every worker gets a sandbox of its own, which is deleted with the worker.
-//! Its main process is a timer, so that it also ends without the proxy.
+//! OpenShell has no time limit for sandboxes. If the proxy crashes it ends the workers, but their
+//! sandboxes stay.
 
 use super::{
     BoxFuture, Launched, Launcher, Program,
-    remote::{self, PROBE_LIMIT, STEP_TIMEOUT},
+    remote::{self, STEP_TIMEOUT},
 };
 use crate::config::{Destination, OpenShellConfig};
 use anyhow::{Context, anyhow, bail, ensure};
 use proto::{
     CreateSandboxRequest, DeleteSandboxRequest, ExecSandboxEvent, ExecSandboxInput,
-    ExecSandboxRequest, FilesystemPolicy, LandlockPolicy, ListSandboxesRequest, NetworkBinary,
-    NetworkEndpoint, NetworkPolicyRule, NetworkTlsMode, Sandbox, SandboxPhase, SandboxPolicy,
-    SandboxSpec, SandboxTemplate, WatchSandboxRequest, WorkspaceSelector, exec_sandbox_event,
+    ExecSandboxRequest, FilesystemPolicy, LandlockPolicy, NetworkBinary, NetworkEndpoint,
+    NetworkPolicyRule, NetworkTlsMode, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec,
+    SandboxTemplate, WatchSandboxRequest, WorkspaceSelector, exec_sandbox_event,
     exec_sandbox_input, open_shell_client::OpenShellClient, sandbox_stream_event,
     workspace_selector::Selection,
 };
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, duplex},
-    time::{Instant, timeout},
+    time::timeout,
 };
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
@@ -29,7 +30,7 @@ use tonic::{
     service::{Interceptor, interceptor::InterceptedService},
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// The part of the gateway's API that is used here.
@@ -39,7 +40,7 @@ mod proto {
 
 /// Set for the proxy to sign in with a token.
 const TOKEN_VAR: &str = "OPENSHELL_TOKEN";
-/// Every sandbox of a proxy has this label.
+/// Every sandbox of a proxy has this label, to find those that a crash left behind.
 const LABEL: (&str, &str) = ("managed-by", "temporal-secure-activity-proxy");
 /// Runs the worker. When it is gone, everything started since is killed, because that could keep its
 /// output open. One by one: OpenShell does not let a process signal a group.
@@ -117,13 +118,11 @@ impl OpenShellLauncher {
             env: remote::env(&program)?,
             config,
         });
-        gateway
-            .delete_leftovers()
-            .await
-            .context("could not list the OpenShell sandboxes")?;
         let probe = vec!["true".to_string()];
-        let mut probe = gateway.clone().start(probe, Some(PROBE_LIMIT)).await?;
-        let status = probe.worker.wait().await?;
+        let mut probe = gateway.clone().start(probe).await?;
+        let status = timeout(STEP_TIMEOUT, probe.worker.wait())
+            .await
+            .context("the OpenShell sandbox does not respond")??;
         ensure!(
             status.success(),
             "the OpenShell sandbox does not work ({status}), see the output above"
@@ -165,10 +164,10 @@ fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 impl Launcher for OpenShellLauncher {
-    fn launch(&self, limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
+    fn launch(&self, _limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
         // In a task of its own, so that dropping the future does not cut off a call to the gateway
         // and lose track of what it started. A worker nobody takes is dropped and so ended.
-        let start = tokio::spawn(self.gateway.clone().start(self.command.clone(), limit));
+        let start = tokio::spawn(self.gateway.clone().start(self.command.clone()));
         Box::pin(async {
             start
                 .await
@@ -178,19 +177,13 @@ impl Launcher for OpenShellLauncher {
 }
 
 impl Gateway {
-    async fn start(
-        self: Arc<Self>,
-        command: Vec<String>,
-        limit: Option<Duration>,
-    ) -> anyhow::Result<Launched> {
+    async fn start(self: Arc<Self>, command: Vec<String>) -> anyhow::Result<Launched> {
         // Chosen here, so that the sandbox can be deleted even if creating it seems to fail.
         let name = new_name();
-        let lifetime = remote::lifetime(limit, self.config.lifetime());
-        let ends_at = Instant::now() + lifetime;
         let (input, worker_input) = duplex(CHUNK);
         let (worker_output, output) = duplex(CHUNK);
         let started = async {
-            self.create_sandbox(&name, lifetime).await?;
+            self.create_sandbox(&name).await?;
             self.exec(&name, command, worker_input).await
         };
         let events = match started.await {
@@ -203,11 +196,11 @@ impl Gateway {
         let id = name.clone();
         let serve = serve(events, worker_output);
         let end = async move { self.end(&name).await };
-        Ok(remote::spawn_task(id, ends_at, (input, output), serve, end))
+        Ok(remote::spawn_task(id, None, (input, output), serve, end))
     }
 
-    /// Creates a sandbox that ends after `lifetime`, and waits until it is ready.
-    async fn create_sandbox(&self, name: &str, lifetime: Duration) -> anyhow::Result<()> {
+    /// Creates a sandbox and waits until it is ready.
+    async fn create_sandbox(&self, name: &str) -> anyhow::Result<()> {
         let config = &self.config;
         let request = CreateSandboxRequest {
             name: name.to_string(),
@@ -221,7 +214,8 @@ impl Gateway {
                     resources: Some(resources(config)),
                 }),
                 policy: Some(policy(&config.network)),
-                command: vec!["sleep".to_string(), lifetime.as_secs().to_string()],
+                // Without a command it is a shell, which takes 5 seconds to end.
+                command: vec!["sleep".to_string(), "infinity".to_string()],
             }),
         };
         let mut client = self.client.clone();
@@ -313,7 +307,7 @@ impl Gateway {
         };
         warn!(
             sandbox = name,
-            error, "Could not delete an OpenShell sandbox, it runs until its time limit"
+            error, "Could not delete an OpenShell sandbox, it stays until someone does"
         );
     }
 
@@ -324,32 +318,6 @@ impl Gateway {
             workspace_scope: self.workspace(),
         };
         self.client.clone().delete_sandbox(request).await?;
-        Ok(())
-    }
-
-    /// Deletes the sandboxes of proxies that crashed, once their time limit has passed. No other
-    /// proxy still uses one that has ended.
-    async fn delete_leftovers(&self) -> anyhow::Result<()> {
-        let mut request = ListSandboxesRequest {
-            label_selector: format!("{}={}", LABEL.0, LABEL.1),
-            workspace_scope: self.workspace(),
-            ..Default::default()
-        };
-        let mut ended = Vec::new();
-        loop {
-            let page = self.client.clone().list_sandboxes(request.clone()).await;
-            let page = page.map_err(|e| anyhow!(text(&e)))?.into_inner();
-            ended.extend(page.sandboxes.into_iter().filter(has_ended));
-            if page.next_page_token.is_empty() {
-                break;
-            }
-            request.page_token = page.next_page_token;
-        }
-        for sandbox in ended {
-            let name = sandbox.metadata.unwrap_or_default().name;
-            info!(sandbox = name, "Deleting a leftover OpenShell sandbox");
-            self.end(&name).await;
-        }
         Ok(())
     }
 
@@ -370,11 +338,6 @@ fn phase(sandbox: &Sandbox) -> SandboxPhase {
         .status
         .as_ref()
         .map_or_else(Default::default, |s| s.phase())
-}
-
-fn has_ended(sandbox: &Sandbox) -> bool {
-    use SandboxPhase::{Completed, Error, Stopped};
-    matches!(phase(sandbox), Completed | Error | Stopped)
 }
 
 /// The most a sandbox may use.
@@ -486,7 +449,6 @@ mod tests {
             image: "debian:trixie-slim".to_string(),
             cpu: 0.5,
             memory_mib: 256,
-            lifetime: Some(10 * MINUTE),
             network: network
                 .iter()
                 .map(|destination| {
@@ -605,25 +567,6 @@ mod tests {
                 .is_err()
         );
         soon(other.worker.kill()).await.unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "needs OpenShell"]
-    async fn a_sandbox_ends_at_its_limit_and_is_cleaned_up() {
-        let launcher = connect("sleep 600", &[]).await;
-        // What a proxy that crashes leaves behind.
-        let name = new_name();
-        let limit = Duration::from_secs(8);
-        launcher.gateway.create_sandbox(&name, limit).await.unwrap();
-        launcher.gateway.delete_leftovers().await.unwrap();
-        let input = tokio::io::empty();
-        let running = launcher
-            .gateway
-            .exec(&name, vec!["true".to_string()], input);
-        running.await.expect("should not be deleted while in use");
-        sleep(limit + Duration::from_secs(2)).await;
-        launcher.gateway.delete_leftovers().await.unwrap();
-        assert!(is_gone(&launcher, &name).await);
     }
 
     #[tokio::test]

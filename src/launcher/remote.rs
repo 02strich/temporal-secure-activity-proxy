@@ -11,17 +11,6 @@ use tokio_util::sync::CancellationToken;
 
 /// Time for each of the steps that start and end a sandbox.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the command that tries out the sandbox at startup may run.
-pub const PROBE_LIMIT: Duration = Duration::from_secs(120);
-/// A sandbox ends by itself this much later than the proxy should have ended it.
-const LIMIT_MARGIN: Duration = Duration::from_secs(10);
-
-/// How long the sandbox of a worker with this `limit` lasts, in whole seconds.
-pub fn lifetime(limit: Option<Duration>, without_limit: Duration) -> Duration {
-    limit.map_or(without_limit, |limit| {
-        Duration::from_secs((limit + LIMIT_MARGIN).as_secs())
-    })
-}
 
 /// The program's environment, for a service that takes only text.
 pub fn env(program: &Program) -> anyhow::Result<HashMap<String, String>> {
@@ -39,11 +28,11 @@ pub fn env(program: &Program) -> anyhow::Result<HashMap<String, String>> {
 /// `serve` until that is done or the worker is to be killed, and then `end`.
 ///
 /// `serve` carries the worker's streams and returns its exit code, or how the connection to it was
-/// lost. `end` ends the sandbox and everything in it. `input` and `output` are the proxy's ends of
+/// lost. `end` ends the sandbox and everything in it. `ends_at` is when it ends by itself, if it does. `input` and `output` are the proxy's ends of
 /// the streams.
 pub fn spawn_task(
     id: String,
-    ends_at: Instant,
+    ends_at: Option<Instant>,
     (input, output): (DuplexStream, DuplexStream),
     serve: impl Future<Output = Result<i32, String>> + Send + 'static,
     end: impl Future<Output = ()> + Send + 'static,
@@ -68,7 +57,7 @@ pub fn spawn_task(
         input: Box::new(input),
         output: Box::new(output),
         worker: Box::new(worker),
-        ends_at: Some(ends_at),
+        ends_at,
     }
 }
 

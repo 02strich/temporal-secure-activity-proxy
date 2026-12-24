@@ -11,8 +11,6 @@ use std::{
 
 /// Workers of a pool are replaced before the end of a sandbox, which should not be all the time.
 const MIN_POOL_TIME: Duration = Duration::from_secs(120);
-/// How long a sandbox on another machine lasts if the config does not say.
-const DEFAULT_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// How long a worker process lives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -104,14 +102,22 @@ impl ModalConfig {
     pub const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
     pub fn lifetime(&self) -> Duration {
-        self.lifetime.unwrap_or(DEFAULT_LIFETIME)
+        self.lifetime.unwrap_or(Duration::from_secs(60 * 60))
     }
 
     fn check(&self, config: &Config) -> anyhow::Result<()> {
-        check_lifetime(self.lifetime, config)?;
         ensure!(
-            self.lifetime() <= Self::MAX_LIFETIME,
-            "sandbox: lifetime must be at most 24h"
+            config.lifecycle == Lifecycle::Pool || self.lifetime.is_none(),
+            "sandbox: lifetime only applies to lifecycle = \"pool\""
+        );
+        ensure!(
+            config.lifecycle == Lifecycle::PerTask
+                || self.lifetime() >= config.replace_time() + MIN_POOL_TIME,
+            "sandbox: lifetime must be at least {MIN_POOL_TIME:?} longer than startup_timeout and shutdown_grace together"
+        );
+        ensure!(
+            self.lifetime() <= Self::MAX_LIFETIME && self.lifetime().subsec_nanos() == 0,
+            "sandbox: lifetime must be in whole seconds and at most 24h"
         );
         check_not_empty(&[("image", &self.image), ("app", &self.app)])?;
         check_resources(self.cpu, self.memory_mib)?;
@@ -145,22 +151,13 @@ pub struct OpenShellConfig {
     /// Memory for each worker.
     #[serde(default = "one_gib")]
     pub memory_mib: u32,
-    /// How long the sandbox of a worker without a limit of its own lasts. The worker is replaced
-    /// before that. Not for [Lifecycle::PerTask].
-    #[serde(default, deserialize_with = "some_duration")]
-    pub lifetime: Option<Duration>,
     /// The only destinations the workers can connect to.
     #[serde(default)]
     pub network: Vec<Destination>,
 }
 
 impl OpenShellConfig {
-    pub fn lifetime(&self) -> Duration {
-        self.lifetime.unwrap_or(DEFAULT_LIFETIME)
-    }
-
     fn check(&self, config: &Config) -> anyhow::Result<()> {
-        check_lifetime(self.lifetime, config)?;
         check_not_empty(&[("image", &self.image), ("workspace", &self.workspace)])?;
         check_resources(self.cpu, self.memory_mib)?;
         ensure!(
@@ -206,24 +203,6 @@ impl<'de> Deserialize<'de> for Destination {
                 ))
             })
     }
-}
-
-/// Checks the time after which the workers of a sandbox on another machine are replaced.
-fn check_lifetime(lifetime: Option<Duration>, config: &Config) -> anyhow::Result<()> {
-    ensure!(
-        config.lifecycle != Lifecycle::PerTask || lifetime.is_none(),
-        "sandbox: lifetime does not apply to lifecycle = \"per-task\""
-    );
-    let lifetime = lifetime.unwrap_or(DEFAULT_LIFETIME);
-    ensure!(
-        config.lifecycle == Lifecycle::PerTask || lifetime >= config.replace_time() + MIN_POOL_TIME,
-        "sandbox: lifetime must be at least {MIN_POOL_TIME:?} longer than startup_timeout and shutdown_grace together"
-    );
-    ensure!(
-        lifetime.subsec_nanos() == 0,
-        "sandbox: lifetime must be in whole seconds"
-    );
-    Ok(())
 }
 
 fn check_not_empty(settings: &[(&str, &String)]) -> anyhow::Result<()> {
@@ -509,7 +488,7 @@ mod tests {
             (
                 &format!("{REQUIRED_MODAL}\nlifetime = \"1h\""),
                 PER_TASK,
-                "per-task",
+                "pool",
             ),
             (&format!("{REQUIRED_MODAL}\ncpu = 0"), PER_TASK, "cpu"),
             (
@@ -575,8 +554,8 @@ mod tests {
             ),
             (
                 &format!("{GATEWAY}\n{IMAGE}\nlifetime = \"1h\""),
-                PER_TASK,
-                "per-task",
+                "",
+                "lifetime",
             ),
             (
                 &format!("{GATEWAY}\n{IMAGE}"),

@@ -190,7 +190,7 @@ Every worker gets one of its own.
 | `region`     | none     | Modal region, such as `"us-east"`. Without it Modal picks one.                                   |
 | `cpu`        | `1.0`    | Physical cores for each worker.                                                                  |
 | `memory_mib` | `1024`   | Memory for each worker.                                                                          |
-| `lifetime`   | `"1h"`   | How long a sandbox lasts, at most `"24h"` (2.9). Only with `lifecycle = "pool"`.                 |
+| `lifetime`   | `"1h"`   | How long a sandbox lasts, at most `"24h"`, see 4. Only with `lifecycle = "pool"`.                |
 | `network`    | `false`  | Whether the workers can use the network.                                                         |
 
 1. The Modal token comes from `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` or from
@@ -199,8 +199,16 @@ Every worker gets one of its own.
    `setsid`. `command` is run in the image. Nothing is copied from the proxy's
    machine.
 3. The proxy does not restrict which files a worker can change in its sandbox.
-4. A sandbox lasts at most 24h, which also limits a task with `"per-task"`.
-5. The proxy connects to `api.modal.com` and `*.w.modal.host`.
+4. `"pool"`: the proxy replaces a worker before its sandbox reaches its `lifetime`.
+   It starts the new worker first, `startup_timeout`, `shutdown_grace` and 10s ahead.
+   Once the new worker is ready, the old one gets no more tasks and has
+   `shutdown_grace` to finish those it has. Then it is killed, and unfinished tasks
+   are lost (6). `lifetime` must be at least 120s longer than `startup_timeout` and
+   `shutdown_grace` together.
+5. If the proxy crashes, Modal ends the sandboxes at their time limit. For
+   `"per-task"` that is 10s after the task's deadline and `shutdown_grace` have
+   passed, but at most 24h after the start. For `"pool"` it is the `lifetime`.
+6. The proxy connects to `api.modal.com` and `*.w.modal.host`.
 
 ### 2.8 `type = "openshell"`
 
@@ -217,7 +225,6 @@ Kubernetes or a virtual machine. Every worker gets one of its own.
 | `image`      | required    | An image the gateway can get, such as `"docker.io/acme/worker:1"`.                                                                                                                                          |
 | `cpu`        | `1.0`       | Most cores for each worker.                                                                                                                                                                                 |
 | `memory_mib` | `1024`      | Most memory for each worker.                                                                                                                                                                                |
-| `lifetime`   | `"1h"`      | How long a sandbox lasts (2.9). Only with `lifecycle = "pool"`.                                                                                                                                             |
 | `network`    | `[]`        | The only destinations the workers can connect to, as `"host:port"`.                                                                                                                                         |
 
 1. The proxy signs in with the certificate in `tls_dir`, with the token in
@@ -230,15 +237,13 @@ Kubernetes or a virtual machine. Every worker gets one of its own.
 3. A worker can read the whole image, and write only to its working directory and
    `/tmp`. The proxy always sends these rules, so the image cannot bring others. The
    gateway's operator can.
-4. The time limit of a sandbox (2.9) is a process inside it. A hostile worker can stop
-   that process, and its sandbox then has no limit.
-5. When the proxy starts, it deletes the sandboxes in the workspace that a crashed
-   proxy left behind and that have ended. They have the label
-   `managed-by=temporal-secure-activity-proxy`. It leaves those of other running
-   proxies alone.
-6. OpenShell ends a worker that leaves more than 4 MiB of its input unread, with exit
+4. OpenShell has no time limit for sandboxes. If the proxy crashes, OpenShell ends the
+   workers, but their sandboxes stay until someone deletes them, together with
+   anything a worker left running in them. They have the label
+   `managed-by=temporal-secure-activity-proxy`.
+5. OpenShell ends a worker that leaves more than 4 MiB of its input unread, with exit
    code 74.
-7. The gateway keeps the values of the variables in `pass_env` with the sandbox.
+6. The gateway keeps the values of the variables in `pass_env` with the sandbox.
 
 ### 2.9 Considerations for all sandbox types
 
@@ -254,17 +259,8 @@ The rest is only about `"modal"` and `"openshell"`:
 
 3. The proxy ends the sandbox when its worker has exited or has to be killed (2.1,
    2.3, 5, 7). Everything in it ends with it.
-4. `"pool"`: the proxy replaces a worker before its sandbox reaches its `lifetime`.
-   It starts the new worker first, `startup_timeout`, `shutdown_grace` and 10s ahead.
-   Once the new worker is ready, the old one gets no more tasks and has
-   `shutdown_grace` to finish those it has. Then it is killed, and unfinished tasks
-   are lost (6). `lifetime` must be at least 120s longer than `startup_timeout` and
-   `shutdown_grace` together.
-5. If the proxy crashes, a sandbox ends at its time limit. For `"per-task"` that is
-   10s after the task's deadline and `shutdown_grace` have passed. For `"pool"` it is
-   the `lifetime`.
-6. The first start with an image takes longer, because the image has to be fetched.
-7. The proxy ignores `HTTP_PROXY` and `HTTPS_PROXY` when it connects to Modal or the
+4. The first start with an image takes longer, because the image has to be fetched.
+5. The proxy ignores `HTTP_PROXY` and `HTTPS_PROXY` when it connects to Modal or the
    gateway. It must be able to reach them without an HTTP proxy.
 
 ## 3. Polling and dispatch
@@ -366,15 +362,10 @@ A second signal makes the proxy exit at once with status 130.
 - **Orphans:** if the proxy crashes, gets SIGKILL or a second signal, it does not
   kill its workers, except in the Linux sandbox. Their stdin closes, which makes a
   well-behaved worker exit. On Modal it stays open, and they run, and cost money,
-  until their time limit (2.9). On OpenShell the workers end, and their sandboxes
-  stay until their time limit (2.9).
+  until their time limit (2.7). On OpenShell the workers end, but their sandboxes
+  stay until someone deletes them (2.8).
 - **Modal client:** Modal has no official client for Rust. The proxy uses
   `terse-modal`, a port of Modal's Go client that also presents itself to Modal as
   that client.
-- **OpenShell time limit:** only this sandbox type depends on a process that the
-  worker can stop (2.8). It matters if the proxy crashes: the sandbox of a hostile
-  worker can then stay until someone deletes it. Modal enforces the limit from
-  outside, and in the bubblewrap sandbox the kernel kills everything when the proxy
-  dies.
 - **OpenShell versions:** the proxy has its own copy of the part of OpenShell's API it
   uses, from v0.1.14. It is tested with the Docker driver only.

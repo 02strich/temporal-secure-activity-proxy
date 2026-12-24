@@ -33,8 +33,8 @@ pub trait Launcher: Send + Sync {
     /// must not leave anything of the worker behind.
     ///
     /// `limit` is the longest the worker may run, if there is a limit. Normally the caller kills it
-    /// in time. But if the proxy crashes, a worker on another machine goes on, so a launcher for
-    /// such workers must also have that machine end them after `limit`. Others can ignore it.
+    /// in time. But if the proxy crashes, a worker on another machine may go on. A launcher for such
+    /// workers must then have that machine end them after `limit`. Others can ignore it.
     fn launch(&self, limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>>;
 }
 

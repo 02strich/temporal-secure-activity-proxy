@@ -12,7 +12,6 @@ import "google/protobuf/struct.proto";
 
 service OpenShell {
   rpc CreateSandbox(CreateSandboxRequest) returns (SandboxResponse);
-  rpc ListSandboxes(ListSandboxesRequest) returns (ListSandboxesResponse);
   rpc DeleteSandbox(DeleteSandboxRequest) returns (DeleteSandboxResponse);
   rpc ExecSandboxInteractive(stream ExecSandboxInput) returns (stream ExecSandboxEvent);
   rpc WatchSandbox(WatchSandboxRequest) returns (stream SandboxStreamEvent);
@@ -24,13 +23,7 @@ message WorkspaceSelector {
   }
 }
 
-message ObjectMeta {
-  string id = 1;
-  string name = 2;
-}
-
 message Sandbox {
-  ObjectMeta metadata = 1;
   SandboxStatus status = 3;
 }
 
@@ -124,18 +117,6 @@ message CreateSandboxRequest {
 
 message SandboxResponse {
   Sandbox sandbox = 1;
-}
-
-message ListSandboxesRequest {
-  int32 page_size = 1;
-  string page_token = 2;
-  string label_selector = 3;
-  WorkspaceSelector workspace_scope = 4;
-}
-
-message ListSandboxesResponse {
-  repeated Sandbox sandboxes = 1;
-  string next_page_token = 2;
 }
 
 message DeleteSandboxRequest {

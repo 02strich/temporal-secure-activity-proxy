@@ -12,6 +12,7 @@ mod launcher;
 mod server;
 mod session;
 mod tasks;
+mod workflow_sessions;
 
 use clap::Parser;
 use config::{Config, Lifecycle};
@@ -23,6 +24,8 @@ use tasks::TaskKind;
 use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+use workflow_sessions::{Job, Settings};
 
 /// Wait before a pool worker is restarted. Doubles up to the maximum while it keeps failing.
 const MIN_RESTART_DELAY: Duration = Duration::from_millis(500);
@@ -127,6 +130,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 }
             }
         }
+        Lifecycle::PerSession => {
+            runners.spawn(run_sessions(ctx.clone()));
+        }
     }
     ctx.shutdown.requested().await;
     ctx.dispatcher.close().await;
@@ -146,6 +152,50 @@ async fn run_tasks(ctx: Arc<Ctx>, kind: TaskKind) {
         };
         session::run_for_task(&ctx, task).await;
     }
+}
+
+/// Runs a worker process for each workflow ID that has tasks, until shutdown.
+async fn run_sessions(ctx: Arc<Ctx>) {
+    let kinds = [
+        (TaskKind::Activity, ctx.config.activities),
+        (TaskKind::Nexus, ctx.config.nexus),
+    ];
+    let config = &ctx.config;
+    // The namespace by its id, because servers can have namespaces of the same name.
+    let info = ctx.namespace_info.namespace_info.as_ref();
+    let scope = format!(
+        "{:?}",
+        (
+            info.map(|i| &i.id),
+            &config.task_queue,
+            &config.deployment_name,
+            &config.deployment_version,
+            &config.command,
+            config.pass_env(),
+        )
+    );
+    let settings = Settings {
+        scope: Uuid::new_v5(&Uuid::nil(), scope.as_bytes()),
+        namespace: ctx.server.namespace.clone(),
+        kinds: kinds.iter().filter(|k| k.1).map(|k| k.0).collect(),
+        max_sessions: config.max_sessions,
+        max_polls: config.max_concurrent_polls,
+        idle_timeout: config.session_idle_timeout,
+    };
+    let run_worker = |mut job: Job| {
+        let ctx = ctx.clone();
+        async move {
+            session::run_assigned(&ctx, job.task, job.queue.as_mut(), job.room).await;
+            job.queue
+        }
+    };
+    workflow_sessions::run(
+        &ctx.dispatcher,
+        settings,
+        ctx.shutdown.requested(),
+        run_worker,
+    )
+    .await;
 }
 
 /// Keeps one place in the pool filled: runs one worker process after another until shutdown.

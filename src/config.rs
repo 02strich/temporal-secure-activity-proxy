@@ -9,8 +9,10 @@ use std::{
     time::Duration,
 };
 
-/// Workers of a pool are replaced before the end of a sandbox, which should not be all the time.
-const MIN_POOL_TIME: Duration = Duration::from_secs(120);
+/// Workers with several tasks are replaced before the end of a sandbox, which should not be all the
+/// time.
+const MIN_SERVING_TIME: Duration = Duration::from_secs(120);
+
 /// How long a worker process lives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -20,6 +22,9 @@ pub enum Lifecycle {
     Pool,
     /// One process for each task, started when the task arrives.
     PerTask,
+    /// One process for all tasks of a workflow ID, started for the first of them and kept for the
+    /// next.
+    PerSession,
 }
 
 /// What confines the workers. The proxy never picks one itself, not even by operating system.
@@ -89,8 +94,8 @@ pub struct ModalConfig {
     /// Memory for each worker.
     #[serde(default = "one_gib")]
     pub memory_mib: u32,
-    /// How long the sandbox of a worker in a pool lasts. The worker is replaced before that. Only
-    /// for [Lifecycle::Pool].
+    /// How long the sandbox of a worker with several tasks lasts. The worker is replaced before
+    /// that. Not for [Lifecycle::PerTask].
     #[serde(default, deserialize_with = "some_duration")]
     pub lifetime: Option<Duration>,
     #[serde(default)]
@@ -107,13 +112,13 @@ impl ModalConfig {
 
     fn check(&self, config: &Config) -> anyhow::Result<()> {
         ensure!(
-            config.lifecycle == Lifecycle::Pool || self.lifetime.is_none(),
-            "sandbox: lifetime only applies to lifecycle = \"pool\""
+            config.lifecycle != Lifecycle::PerTask || self.lifetime.is_none(),
+            "sandbox: lifetime does not apply to lifecycle = \"per-task\""
         );
         ensure!(
             config.lifecycle == Lifecycle::PerTask
-                || self.lifetime() >= config.replace_time() + MIN_POOL_TIME,
-            "sandbox: lifetime must be at least {MIN_POOL_TIME:?} longer than startup_timeout and shutdown_grace together"
+                || self.lifetime() >= config.replace_time() + MIN_SERVING_TIME,
+            "sandbox: lifetime must be at least {MIN_SERVING_TIME:?} longer than startup_timeout and shutdown_grace together"
         );
         ensure!(
             self.lifetime() <= Self::MAX_LIFETIME && self.lifetime().subsec_nanos() == 0,
@@ -242,6 +247,13 @@ pub struct Config {
     /// Most tasks, and so processes, at once for each of activities and Nexus. Only for
     /// [Lifecycle::PerTask].
     pub max_concurrent_tasks: Option<usize>,
+    /// Most processes at once for each of activities and Nexus. Without it there is no limit. Only
+    /// for [Lifecycle::PerSession].
+    pub max_sessions: Option<usize>,
+    /// How long the process of a workflow ID waits for another task. Without it there is no limit.
+    /// Only for [Lifecycle::PerSession].
+    #[serde(default, deserialize_with = "some_duration")]
+    pub session_idle_timeout: Option<Duration>,
 
     /// Set together with the version to take only the tasks the server routes to that version.
     pub deployment_name: Option<String>,
@@ -261,8 +273,7 @@ pub struct Config {
     /// Time the worker has to send Ready after it starts.
     #[serde(default = "thirty_seconds", deserialize_with = "duration")]
     pub startup_timeout: Duration,
-    /// Time a worker has to exit: after SIGINT or SIGTERM, and in [Lifecycle::PerTask] after its
-    /// task.
+    /// Time a worker has to exit: after SIGINT or SIGTERM, and when it gets no more tasks.
     #[serde(default = "thirty_seconds", deserialize_with = "duration")]
     pub shutdown_grace: Duration,
 }
@@ -283,6 +294,11 @@ impl Config {
     /// Time for a new worker to start and the one it replaces to exit.
     pub fn replace_time(&self) -> Duration {
         self.startup_timeout + self.shutdown_grace
+    }
+
+    /// Time a sandbox must still last to start another worker in it.
+    pub fn min_time_left(&self) -> Duration {
+        self.replace_time() + MIN_SERVING_TIME / 2
     }
 
     pub fn pool_size(&self) -> usize {
@@ -346,6 +362,7 @@ impl Config {
             ("max_concurrent_polls", config.max_concurrent_polls),
             ("pool_size", config.pool_size()),
             ("max_concurrent_tasks", config.max_concurrent_tasks()),
+            ("max_sessions", config.max_sessions.unwrap_or(1)),
         ] {
             ensure!(value > 0, "{name} must be at least 1");
         }
@@ -356,6 +373,11 @@ impl Config {
         ensure!(
             config.lifecycle == Lifecycle::PerTask || config.max_concurrent_tasks.is_none(),
             "max_concurrent_tasks only applies to lifecycle = \"per-task\""
+        );
+        ensure!(
+            config.lifecycle == Lifecycle::PerSession
+                || (config.max_sessions.is_none() && config.session_idle_timeout.is_none()),
+            "max_sessions and session_idle_timeout only apply to lifecycle = \"per-session\""
         );
         Ok(config)
     }
@@ -442,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_settings_of_the_other_lifecycle() {
+    fn refuses_settings_of_another_lifecycle() {
         for (extra, want) in [
             ("", Some(Lifecycle::Pool)),
             ("lifecycle = \"pool\"\npool_size = 3", Some(Lifecycle::Pool)),
@@ -450,7 +472,22 @@ mod tests {
                 "lifecycle = \"per-task\"\nmax_concurrent_tasks = 3",
                 Some(Lifecycle::PerTask),
             ),
+            (
+                "lifecycle = \"per-session\"\nmax_sessions = 3\nsession_idle_timeout = \"1m\"",
+                Some(Lifecycle::PerSession),
+            ),
             ("lifecycle = \"per-task\"\npool_size = 3", None),
+            (
+                "lifecycle = \"per-session\"\nmax_concurrent_tasks = 3",
+                None,
+            ),
+            ("lifecycle = \"per-session\"", Some(Lifecycle::PerSession)),
+            ("lifecycle = \"per-session\"\nmax_sessions = 0", None),
+            ("max_sessions = 3", None),
+            (
+                "lifecycle = \"per-task\"\nsession_idle_timeout = \"1m\"",
+                None,
+            ),
             ("max_concurrent_tasks = 3", None),
             ("pool_size = 0", None),
         ] {
@@ -475,6 +512,11 @@ mod tests {
         };
         assert_eq!((modal.cpu, modal.network), (2.0, false));
         parse(REQUIRED_MODAL, "pool_size = 2").unwrap();
+        parse(
+            &format!("{REQUIRED_MODAL}\nlifetime = \"2h\""),
+            "lifecycle = \"per-session\"",
+        )
+        .unwrap();
         for (sandbox, rest, want) in [
             ("app = \"workers\"", PER_TASK, "image"),
             ("image = \"python:3.13\"", PER_TASK, "app"),
@@ -488,7 +530,7 @@ mod tests {
             (
                 &format!("{REQUIRED_MODAL}\nlifetime = \"1h\""),
                 PER_TASK,
-                "pool",
+                "per-task",
             ),
             (&format!("{REQUIRED_MODAL}\ncpu = 0"), PER_TASK, "cpu"),
             (

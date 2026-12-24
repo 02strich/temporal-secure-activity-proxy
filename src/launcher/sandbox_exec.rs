@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
+use uuid::Uuid;
 
 /// Programs and libraries of the operating system, readable for every worker.
 const SYSTEM: &[&str] = &[
@@ -123,7 +124,11 @@ impl SandboxExecLauncher {
 }
 
 impl Launcher for SandboxExecLauncher {
-    fn launch(&self, _limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
+    fn launch(
+        &self,
+        _limit: Option<Duration>,
+        _session: Option<Uuid>,
+    ) -> BoxFuture<'_, anyhow::Result<Launched>> {
         Box::pin(async {
             let dir = tempfile::Builder::new()
                 .prefix("temporal-worker-")

@@ -1,11 +1,12 @@
 //! Runs workers in sandboxes of OpenShell, whose gateway starts them with Docker, Podman, Kubernetes
 //! or as virtual machines. Every worker gets a sandbox of its own, which is deleted with the worker.
+//! Only workers of a session share one, if they belong to different proxies.
 //! OpenShell has no time limit for sandboxes. If the proxy crashes it ends the workers, but their
 //! sandboxes stay.
 
 use super::{
     BoxFuture, Launched, Launcher, Program,
-    remote::{self, STEP_TIMEOUT},
+    remote::{self, Found, Process, STEP_TIMEOUT, Service},
 };
 use crate::config::{Destination, OpenShellConfig};
 use anyhow::{Context, anyhow, bail, ensure};
@@ -13,20 +14,20 @@ use openshell_sdk::{
     AuthConfig, ClientConfig, ClientIdentity, DeleteOptions, OpenShellClient, SdkError,
     raw::proto::{
         CreateSandboxRequest, ExecSandboxEvent, ExecSandboxInput, ExecSandboxRequest,
-        FilesystemPolicy, LandlockPolicy, NetworkBinary, NetworkEndpoint, NetworkPolicyRule,
-        NetworkTlsMode, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec, SandboxTemplate,
-        WatchSandboxRequest, WorkspaceSelector, exec_sandbox_event, exec_sandbox_input,
-        sandbox_stream_event, workspace_selector,
+        FilesystemPolicy, GetSandboxRequest, LandlockPolicy, NetworkBinary, NetworkEndpoint,
+        NetworkPolicyRule, NetworkTlsMode, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec,
+        SandboxTemplate, WatchSandboxRequest, WorkspaceSelector, exec_sandbox_event,
+        exec_sandbox_input, sandbox_stream_event, workspace_selector,
     },
 };
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, duplex},
-    time::timeout,
+    time::{Instant, sleep, timeout},
 };
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
-use tonic::{Status, Streaming};
+use tonic::{Code, Status, Streaming};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -54,6 +55,8 @@ exit $code
 
 /// Input is sent to the gateway in messages of at most this size.
 const CHUNK: usize = 256 * 1024;
+/// How often to look whether the sandbox of a worker is still there.
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct OpenShellLauncher {
     command: Vec<String>,
@@ -61,6 +64,7 @@ pub struct OpenShellLauncher {
 }
 
 /// What it takes to create a sandbox.
+#[derive(Clone)]
 struct Gateway {
     client: OpenShellClient,
     env: HashMap<String, String>,
@@ -81,8 +85,8 @@ impl OpenShellLauncher {
             env: remote::env(&program)?,
             config,
         });
-        let probe = vec!["true".to_string()];
-        let mut probe = gateway.clone().start(probe).await?;
+        let probe = run_worker(vec!["true".to_string()]);
+        let mut probe = remote::start(gateway.clone(), probe, None).await?;
         let status = timeout(STEP_TIMEOUT, probe.worker.wait())
             .await
             .context("the OpenShell sandbox does not respond")??;
@@ -124,10 +128,23 @@ fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 impl Launcher for OpenShellLauncher {
-    fn launch(&self, _limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
+    fn launch(
+        &self,
+        _limit: Option<Duration>,
+        session: Option<Uuid>,
+    ) -> BoxFuture<'_, anyhow::Result<Launched>> {
+        let (gateway, command) = (self.gateway.clone(), self.command.clone());
         // In a task of its own, so that dropping the future does not cut off a call to the gateway
         // and lose track of what it started. A worker nobody takes is dropped and so ended.
-        let start = tokio::spawn(self.gateway.clone().start(self.command.clone()));
+        let start = tokio::spawn(async move {
+            match session {
+                Some(session) => {
+                    let names = gateway.shared_names(session);
+                    remote::start_shared(gateway, names, command).await
+                }
+                None => remote::start(gateway, run_worker(command), None).await,
+            }
+        });
         Box::pin(async {
             start
                 .await
@@ -136,34 +153,28 @@ impl Launcher for OpenShellLauncher {
     }
 }
 
-impl Gateway {
-    async fn start(self: Arc<Self>, command: Vec<String>) -> anyhow::Result<Launched> {
-        // Chosen here, so that the sandbox can be deleted even if creating it seems to fail.
-        let name = new_name();
-        let (input, worker_input) = duplex(CHUNK);
-        let (worker_output, output) = duplex(CHUNK);
-        let started = async {
-            self.create_sandbox(&name).await?;
-            self.exec(&name, command, worker_input).await
-        };
-        let events = match started.await {
-            Ok(events) => events,
-            Err(e) => {
-                self.end(&name).await;
-                return Err(e);
-            }
-        };
-        let id = name.clone();
-        let serve = serve(events, worker_output);
-        let end = async move { self.end(&name).await };
-        Ok(remote::spawn_task(id, None, (input, output), serve, end))
-    }
+/// A sandbox that was ready.
+#[derive(Clone)]
+struct OpenShellSandbox {
+    name: String,
+    /// Tells it from later ones with the same name.
+    id: String,
+}
 
-    /// Creates a sandbox and waits until it is ready.
-    async fn create_sandbox(&self, name: &str) -> anyhow::Result<()> {
+impl Service for Gateway {
+    type Sandbox = OpenShellSandbox;
+
+    async fn create(
+        &self,
+        name: Option<&str>,
+        _limit: Option<Duration>,
+    ) -> anyhow::Result<Option<OpenShellSandbox>> {
+        let shared = name.is_some();
+        // Chosen here, so that the sandbox can be deleted even if creating it seems to fail.
+        let name = name.map_or_else(new_name, String::from);
         let config = &self.config;
         let request = CreateSandboxRequest {
-            name: name.to_string(),
+            name: name.clone(),
             labels: HashMap::from([(LABEL.0.to_string(), LABEL.1.to_string())]),
             workspace_scope: self.workspace(),
             spec: Some(SandboxSpec {
@@ -182,8 +193,142 @@ impl Gateway {
             ..Default::default()
         };
         let mut client = self.client.raw_grpc();
+        let created = timeout(STEP_TIMEOUT, client.create_sandbox(request)).await;
+        let id = match created {
+            Ok(Ok(response)) => id(response.into_inner().sandbox.as_ref()),
+            Ok(Err(e)) if shared && e.code() == Code::AlreadyExists => return Ok(None),
+            failed => {
+                // Another proxy may have created the shared one.
+                if !shared {
+                    self.end_by_name(&name).await;
+                }
+                return Err(match failed {
+                    Ok(Err(e)) => anyhow!("could not create an OpenShell sandbox: {}", text(&e)),
+                    _ => anyhow!("the OpenShell gateway took too long to create a sandbox"),
+                });
+            }
+        };
+        let sandbox = OpenShellSandbox { name, id };
+        if let Err(e) = self.wait_until_ready(&sandbox.name).await {
+            self.end(&sandbox).await;
+            return Err(e);
+        }
+        Ok(Some(sandbox))
+    }
+
+    async fn find(&self, name: &str) -> anyhow::Result<Found<OpenShellSandbox>> {
+        let Some(sandbox) = self.get(name).await? else {
+            return Ok(Found::Gone);
+        };
+        let found = OpenShellSandbox {
+            name: name.to_string(),
+            id: id(Some(&sandbox)),
+        };
+        if phase(&sandbox) == SandboxPhase::Deleting {
+            return Ok(Found::Gone);
+        }
+        if let Err(e) = self.wait_until_ready(name).await {
+            debug!(name, "Deleting a shared sandbox that does not work: {e:#}");
+            self.end(&found).await;
+            return Ok(Found::Gone);
+        }
+        Ok(Found::Sandbox(found))
+    }
+
+    async fn run(
+        &self,
+        sandbox: &OpenShellSandbox,
+        command: Vec<String>,
+    ) -> anyhow::Result<Process> {
+        let (input, worker_input) = duplex(CHUNK);
+        let (worker_output, output) = duplex(CHUNK);
+        let events = self.exec(&sandbox.name, command, worker_input).await?;
+        let (gateway, sandbox) = (self.clone(), sandbox.clone());
+        let serve = async move {
+            tokio::select! {
+                served = serve(events, worker_output) => served,
+                // The gateway does not end the streams of a sandbox that is deleted.
+                _ = gateway.until_gone(&sandbox) => {
+                    Err("the OpenShell sandbox was deleted".to_string())
+                }
+            }
+        };
+        Ok(Process {
+            input,
+            output,
+            serve: Box::pin(serve),
+        })
+    }
+
+    async fn end(&self, sandbox: &OpenShellSandbox) {
+        // The gateway deletes by name only, and that can belong to a new sandbox by now.
+        match self.get(&sandbox.name).await {
+            Ok(Some(current)) if id(Some(&current)) == sandbox.id => {}
+            Ok(_) => return debug!(sandbox = sandbox.name, "The OpenShell sandbox is gone"),
+            Err(e) => warn!(sandbox = sandbox.name, "{e:#}"),
+        }
+        self.end_by_name(&sandbox.name).await;
+    }
+
+    fn id(sandbox: &OpenShellSandbox) -> String {
+        sandbox.name.clone()
+    }
+
+    fn ends_at(_sandbox: &OpenShellSandbox) -> Option<Instant> {
+        None
+    }
+}
+
+impl Gateway {
+    /// OpenShell takes at most 19 characters.
+    fn shared_names(&self, session: Uuid) -> [String; 2] {
+        let OpenShellConfig {
+            image,
+            cpu,
+            memory_mib,
+            network,
+            // Say where the sandbox is and not what it is, and may differ between machines.
+            gateway: _,
+            tls_dir: _,
+            workspace: _,
+        } = &self.config;
+        remote::shared_names(session, &(image, cpu, memory_mib, network))
+            .map(|name| format!("s-{:016x}", name.as_u64_pair().0))
+    }
+
+    async fn get(&self, name: &str) -> anyhow::Result<Option<Sandbox>> {
+        let request = GetSandboxRequest {
+            name: name.to_string(),
+            workspace_scope: self.workspace(),
+        };
+        let mut client = self.client.raw_grpc();
+        let found = timeout(STEP_TIMEOUT, client.get_sandbox(request))
+            .await
+            .context("the OpenShell gateway does not respond")?;
+        match found {
+            Ok(response) => Ok(response.into_inner().sandbox),
+            Err(e) if e.code() == Code::NotFound => Ok(None),
+            Err(e) => bail!("could not look for an OpenShell sandbox: {}", text(&e)),
+        }
+    }
+
+    /// Returns when a sandbox was deleted or is just being deleted.
+    async fn until_gone(&self, sandbox: &OpenShellSandbox) {
+        loop {
+            sleep(CHECK_INTERVAL).await;
+            match self.get(&sandbox.name).await {
+                Ok(Some(current))
+                    if id(Some(&current)) == sandbox.id
+                        && phase(&current) != SandboxPhase::Deleting => {}
+                Ok(_) => return,
+                Err(e) => debug!(sandbox = sandbox.name, "{e:#}"),
+            }
+        }
+    }
+
+    async fn wait_until_ready(&self, name: &str) -> anyhow::Result<()> {
+        let mut client = self.client.raw_grpc();
         let ready = async {
-            client.create_sandbox(request).await?;
             let request = WatchSandboxRequest {
                 sandbox: name.to_string(),
                 follow_status: true,
@@ -224,18 +369,13 @@ impl Gateway {
         Ok(())
     }
 
-    /// Starts the worker in a sandbox that is ready.
+    /// Starts a command in a sandbox that is ready.
     async fn exec(
         &self,
         sandbox: &str,
         command: Vec<String>,
         input: impl AsyncRead + Send + 'static,
     ) -> anyhow::Result<Streaming<ExecSandboxEvent>> {
-        let command = ["sh", "-c", RUN_WORKER, "worker"]
-            .map(String::from)
-            .into_iter()
-            .chain(command)
-            .collect();
         let start = exec_sandbox_input::Payload::Start(ExecSandboxRequest {
             sandbox: sandbox.to_string(),
             command,
@@ -263,8 +403,7 @@ impl Gateway {
         Ok(events.into_inner())
     }
 
-    /// Ends a sandbox and everything in it.
-    async fn end(&self, name: &str) {
+    async fn end_by_name(&self, name: &str) {
         let error = match timeout(STEP_TIMEOUT, self.delete(name)).await {
             Ok(Ok(())) => return debug!(sandbox = name, "Deleted the OpenShell sandbox"),
             Ok(Err(e)) => e.grpc_status().map_or_else(|| e.to_string(), text),
@@ -297,6 +436,22 @@ impl Gateway {
 /// A name for a sandbox that no other has. OpenShell takes at most 19 characters.
 fn new_name() -> String {
     format!("w-{:016x}", Uuid::new_v4().as_u64_pair().0)
+}
+
+fn run_worker(command: Vec<String>) -> Vec<String> {
+    ["sh", "-c", RUN_WORKER, "worker"]
+        .map(String::from)
+        .into_iter()
+        .chain(command)
+        .collect()
+}
+
+/// The id of a sandbox, which the gateway makes up.
+fn id(sandbox: Option<&Sandbox>) -> String {
+    sandbox
+        .and_then(|s| s.metadata.as_ref())
+        .map(|m| m.id.clone())
+        .unwrap_or_default()
 }
 
 fn phase(sandbox: &Sandbox) -> SandboxPhase {
@@ -400,7 +555,7 @@ fn text(status: &Status) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{io::AsyncReadExt, time::sleep};
+    use tokio::io::AsyncReadExt;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -448,7 +603,7 @@ mod tests {
     }
 
     async fn all_output(launcher: &OpenShellLauncher) -> String {
-        let mut launched = launcher.launch(Some(MINUTE)).await.unwrap();
+        let mut launched = launcher.launch(Some(MINUTE), None).await.unwrap();
         let mut output = String::new();
         soon(launched.output.read_to_string(&mut output))
             .await
@@ -485,7 +640,7 @@ mod tests {
     #[ignore = "needs OpenShell"]
     async fn worker_talks_over_its_streams_and_exits_when_input_closes() {
         let launcher = connect("echo $PASSED; cat; exit 3", &[]).await;
-        let mut launched = launcher.launch(Some(MINUTE)).await.unwrap();
+        let mut launched = launcher.launch(Some(MINUTE), None).await.unwrap();
         assert_eq!(line(&mut launched).await, "a 'value'");
         let sent: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
         let mut received = Vec::new();
@@ -508,7 +663,7 @@ mod tests {
     async fn what_a_worker_started_ends_with_it() {
         // The background process holds the output open.
         let launcher = connect("sleep 600 & setsid sleep 600 & echo started", &[]).await;
-        let mut launched = launcher.launch(Some(MINUTE)).await.unwrap();
+        let mut launched = launcher.launch(Some(MINUTE), None).await.unwrap();
         assert_eq!(line(&mut launched).await, "started");
         assert!(soon(launched.worker.wait()).await.unwrap().success());
         assert!(is_gone(&launcher, &launched.id).await);
@@ -520,10 +675,10 @@ mod tests {
         // Fills its output, which nobody reads, once it has said what it found.
         let script = "ls /tmp | wc -l; echo x > /tmp/file; read; exec cat /dev/zero";
         let launcher = connect(script, &[]).await;
-        let mut other = launcher.launch(None).await.unwrap();
+        let mut other = launcher.launch(None, None).await.unwrap();
         assert_eq!(line(&mut other).await, "0");
         for kill in [true, false] {
-            let mut launched = launcher.launch(None).await.unwrap();
+            let mut launched = launcher.launch(None, None).await.unwrap();
             assert_eq!(line(&mut launched).await, "0");
             launched.input.write_all(b"\n").await.unwrap();
             sleep(Duration::from_secs(2)).await;
@@ -541,6 +696,15 @@ mod tests {
                 .is_err()
         );
         soon(other.worker.kill()).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OpenShell"]
+    async fn a_worker_is_lost_when_its_sandbox_is_deleted() {
+        let launcher = connect("cat", &[]).await;
+        let mut launched = launcher.launch(None, None).await.unwrap();
+        launcher.gateway.delete(&launched.id).await.unwrap();
+        soon(launched.worker.wait()).await.unwrap_err();
     }
 
     #[tokio::test]
@@ -563,5 +727,35 @@ mod tests {
             let launcher = connect(script, network).await;
             assert_eq!(all_output(&launcher).await, want);
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OpenShell"]
+    async fn workers_of_a_session_share_a_sandbox() {
+        let script = "echo x >> /tmp/file; wc -l < /tmp/file; sleep 600 & cat";
+        // Two proxies.
+        let (one, other) = tokio::join!(connect(script, &[]), connect(script, &[]));
+        let session = Some(Uuid::new_v4());
+        let (first, second) = tokio::join!(one.launch(None, session), other.launch(None, session));
+        let (mut first, mut second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first.id, second.id);
+        let lines = [line(&mut first).await, line(&mut second).await];
+        assert!(lines.contains(&"2".to_string()), "{lines:?}");
+        let mut elsewhere = one.launch(None, Some(Uuid::new_v4())).await.unwrap();
+        assert_eq!(line(&mut elsewhere).await, "1");
+        soon(elsewhere.worker.kill()).await.unwrap();
+
+        soon(first.worker.kill()).await.unwrap();
+        second.input.write_all(b"still here\n").await.unwrap();
+        assert_eq!(line(&mut second).await, "still here");
+        let mut third = one.launch(None, session).await.unwrap();
+        assert_eq!(line(&mut third).await, "3");
+        soon(second.worker.kill()).await.unwrap();
+        soon(third.worker.kill()).await.unwrap();
+        assert!(is_gone(&one, &first.id).await);
+        // The name is free again.
+        let mut next = other.launch(None, session).await.unwrap();
+        assert_eq!(line(&mut next).await, "1");
+        soon(next.worker.kill()).await.unwrap();
     }
 }

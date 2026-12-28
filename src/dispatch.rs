@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use temporalio_client::tonic::Status;
 use temporalio_common::protos::temporal::api::workflowservice::v1::{
@@ -58,6 +58,13 @@ impl Response {
 pub struct Task {
     pub response: Response,
     pub inflight: InFlight,
+}
+
+impl Task {
+    /// Whether it waited so long that the server has already timed it out.
+    pub fn is_expired(&self) -> bool {
+        self.inflight.expired(Instant::now()).is_some()
+    }
 }
 
 /// Where tasks come from.

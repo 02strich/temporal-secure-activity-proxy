@@ -5,6 +5,7 @@ use super::{BoxFuture, Launched, Launcher, Program, child};
 use crate::config::LocalSandbox;
 use std::{ffi::OsString, path::Path, time::Duration};
 use tokio::process::Command;
+use uuid::Uuid;
 
 /// The worker's private directory. It exists only inside the sandbox and goes away with it.
 const PRIVATE_DIR: &str = "/tmp";
@@ -89,7 +90,11 @@ impl BubblewrapLauncher {
 }
 
 impl Launcher for BubblewrapLauncher {
-    fn launch(&self, _limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>> {
+    fn launch(
+        &self,
+        _limit: Option<Duration>,
+        _session: Option<Uuid>,
+    ) -> BoxFuture<'_, anyhow::Result<Launched>> {
         Box::pin(async {
             let mut command = Command::new("bwrap");
             command

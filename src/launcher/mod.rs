@@ -24,6 +24,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::Instant,
 };
+use uuid::Uuid;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -35,7 +36,14 @@ pub trait Launcher: Send + Sync {
     /// `limit` is the longest the worker may run, if there is a limit. Normally the caller kills it
     /// in time. But if the proxy crashes, a worker on another machine may go on. A launcher for such
     /// workers must then have that machine end them after `limit`. Others can ignore it.
-    fn launch(&self, limit: Option<Duration>) -> BoxFuture<'_, anyhow::Result<Launched>>;
+    ///
+    /// `session` is the same for workers that should share a sandbox, although they were started by
+    /// different proxies. Where that is not possible it is ignored.
+    fn launch(
+        &self,
+        limit: Option<Duration>,
+        session: Option<Uuid>,
+    ) -> BoxFuture<'_, anyhow::Result<Launched>>;
 }
 
 /// A worker that was just started.
@@ -94,7 +102,7 @@ pub async fn from_config(config: &Config) -> anyhow::Result<Arc<dyn Launcher>> {
         }
         // These try themselves out when they connect.
         Some(SandboxConfig::Modal(modal)) => {
-            Arc::new(ModalLauncher::connect(worker, modal.clone()).await?)
+            Arc::new(ModalLauncher::connect(worker, modal.clone(), config.min_time_left()).await?)
         }
         Some(SandboxConfig::Openshell(openshell)) => {
             Arc::new(OpenShellLauncher::connect(worker, openshell.clone()).await?)
@@ -118,7 +126,7 @@ async fn local<L: Launcher>(
         command: vec!["/usr/bin/true".to_string()],
         env: worker.env.clone(),
     };
-    let mut launched = new(probe, sandbox.clone())?.launch(None).await?;
+    let mut launched = new(probe, sandbox.clone())?.launch(None, None).await?;
     let status = launched.worker.wait().await?;
     ensure!(
         status.success(),
@@ -139,7 +147,9 @@ mod tests {
     async fn launch(command: &[&str]) -> anyhow::Result<Launched> {
         let command = command.iter().map(|s| s.to_string()).collect();
         let env = vec![("PASSED".to_string(), "a value".into())];
-        ProcessLauncher(Program { command, env }).launch(None).await
+        ProcessLauncher(Program { command, env })
+            .launch(None, None)
+            .await
     }
 
     async fn soon<T>(what: impl Future<Output = T>) -> T {
@@ -218,7 +228,7 @@ mod tests {
         } else {
             Box::new(BubblewrapLauncher::new(program, sandbox))
         };
-        let mut launched = launcher.launch(None).await.unwrap();
+        let mut launched = launcher.launch(None, None).await.unwrap();
         let mut output = String::new();
         soon(launched.output.read_to_string(&mut output))
             .await

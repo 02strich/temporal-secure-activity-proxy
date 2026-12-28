@@ -81,7 +81,7 @@ sandbox's `lifetime` ends.
 
 Several proxies can serve the same task queue. On Modal and OpenShell their workers for
 one workflow ID share a sandbox, and so its files. With the other sandbox types, and
-without one, each proxy has its own.
+without one, each proxy has its own, so let only one proxy serve the task queue there.
 Section 2.4 of the [spec](docs/SPEC.md#24-lifecycle--per-session) has the details.
 
 `per-task` keeps tasks apart, but each one pays for starting the worker, and that

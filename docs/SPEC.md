@@ -108,6 +108,16 @@ The proxy's identity on every request to the server is
 
 ### 2.4 `lifecycle = "per-session"`
 
+Which setups keep a workflow's files together depends on the sandbox type:
+
+| Sandbox                                | One proxy on the task queue | Several proxies on the task queue               |
+| -------------------------------------- | --------------------------- | ----------------------------------------------- |
+| `"modal"`, `"openshell"`               | yes                         | yes, they share the workflow's sandbox (10, 11) |
+| `"sandbox-exec"`, `"bubblewrap"`, none | yes                         | **no**, each proxy has its own files            |
+
+So with a local sandbox or none, let only one proxy serve the task queue. The proxy
+cannot tell whether there are others.
+
 1. All activities of a workflow ID go to the same worker process, and so do the Nexus
    operations the workflow calls. What they leave in its memory, its private directory
    and its sandbox is there for the next. With a sandbox (2.5), workflows with other
@@ -123,17 +133,24 @@ The proxy's identity on every request to the server is
    (5), its sandbox reaches the end of its `lifetime` (2.8) or the proxy shuts down.
    Without `max_sessions` either, nothing else ends the workers of finished workflows,
    so set at least one of the two, except on `"modal"`.
+   With several proxies, each one counts from the last task that it gave its own
+   worker. A shared sandbox (11) stays as long as any proxy has a worker in it, so its
+   files last until `session_idle_timeout` after the last task on any of them.
 5. `max_sessions` is optional and protects the proxy's machine. Without it, every
    workflow ID gets a worker, however many there are. With it, at most that many
-   workers run at once for activities and as many for Nexus tasks, so twice that if the proxy serves both. When that many run and a task of
+   workers run at once for activities and as many for Nexus tasks, so twice that
+   if the proxy serves both. When that many run and a task of
    another workflow ID comes, the proxy kills the worker that was idle for the longest
    and logs a warning. While `max_sessions` workers are busy with one kind of task, it
    takes no more of that kind from the server, not even for the workflows they belong
    to. For sessions not to end early, `max_sessions` must be at least the number of
    workflows that are active at the same time.
-6. When a worker exits or is killed, what it held is lost. The next task of that
-   workflow ID gets a new worker in an empty sandbox, unless other proxies still use
-   the old one (11). That goes for a retry after a timeout as well (5.5).
+6. When a worker exits or is killed, what it held in memory is lost, and its sandbox
+   ends with it. The next task of that workflow ID gets a new worker in an empty
+   sandbox. That goes for a retry after a timeout as well (5.5). The exception is a
+   sandbox that several proxies share (11). Each has a worker of its own in it, so when
+   one worker exits, those of the other proxies go on, and the sandbox and its files
+   stay. The next worker joins them.
 7. While a task is past its timeout, or less than 500ms before it, the worker gets no
    others. They wait until it has finished or the worker is killed, and then go to the
    next. One that times out while it waits is dropped, because the server has already
@@ -141,10 +158,15 @@ The proxy's identity on every request to the server is
 8. The workflow of a Nexus operation comes from the link to its caller in the task. A
    workflow in another namespace is another workflow, even with the same ID. The link
    is as trustworthy as the caller: one that calls the Nexus endpoint directly, not
-   from a workflow, can name any workflow and so get into its session.
+   from a workflow, can name any workflow and so get into its session (8).
 9. A task that names no workflow gets a worker of its own, as in 2.3. That is the case
    for an activity that no workflow started, for a Nexus operation without such a link
-   and for the cancellation of a Nexus operation, which never has one.
+   and for the cancellation of a Nexus operation, which never has one. A cancellation
+   comes as a task of its own, only for an operation that was started asynchronously.
+   Its handler gets the operation token that the start returned, but not the session's
+   memory or files. So the token has to be enough to cancel the operation, for example
+   the ID of a job in another system. Work that runs in the session's worker or sandbox
+   cannot be cancelled this way (8).
 10. If several proxies serve the task queue, tasks of one workflow ID can go to each of
     them, and each starts a worker of its own for it. On `"modal"` and `"openshell"`
     these workers share one sandbox, see 11. With every other sandbox type, and without
@@ -421,6 +443,11 @@ A second signal makes the proxy exit at once with status 130.
 - **No sandbox by default:** without a `[sandbox]` section the worker can use the
   network and read any file the proxy's user can, including `temporal.toml` and
   TLS keys, and it can look up the proxy's environment.
+- **Nexus callers choose the session:** with `"per-session"`, whoever can call the
+  Nexus endpoint directly can name any workflow in the link and get into its session
+  (2.4). To do: see whether the proxy can check that the link is genuine.
+- **Nexus cancellations:** with `"per-session"`, they do not reach the session of the
+  operation (2.4). To do: see whether the operation token can lead the proxy to it.
 - **Resources:** there is no limit on how many worker polls and so tasks a pool
   worker can hold, and except on Modal and OpenShell none on CPU and memory.
 - **Network:** except on OpenShell it is all or nothing. A worker with network access

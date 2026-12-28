@@ -1,5 +1,7 @@
-# Lets the workers of several proxies share a sandbox. Each proxy runs one worker in it, under a
-# name of its own. Usage:
+# Only for lifecycle = "per-session" on Modal and OpenShell, where the workers of several proxies share
+# the sandbox of a workflow. The proxies do not know each other, so this keeps track in the sandbox of
+# who is in it, for the last one to end it. Each proxy runs one worker in it, under a name of its own.
+# A proxy cannot tell whether there are others, so it is also used when there is only one. Usage:
 #   run NAME COMMAND...   runs a worker. First writes "J" if it can, or "E" if the sandbox is ending.
 #   leave NAME [created]  kills the worker NAME. Exits with 3 if nobody else is in the sandbox, which
 #                         then has to be ended, because it takes no more workers.

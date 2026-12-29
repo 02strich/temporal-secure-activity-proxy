@@ -8,7 +8,7 @@
 
 use crate::{
     dispatch::{Dispatcher, Response, Task, TaskSource},
-    session::MoreTasks,
+    session::{Event, Feed, Purpose},
     tasks::TaskKind,
 };
 use std::{future::Future, time::Duration};
@@ -51,7 +51,7 @@ struct WorkflowKey {
 pub struct Job {
     pub task: Task,
     /// Brings the other tasks of the workflow ID. Absent if there is no workflow ID.
-    pub queue: Option<MoreTasks>,
+    pub queue: Option<Feed>,
     /// The worker must not start before this is set.
     pub room: Option<CancellationToken>,
 }
@@ -79,7 +79,7 @@ struct Sessions<F> {
     run_worker: F,
     /// Without evicted sessions, which are replaced by one that waits for their end.
     sessions: Vec<Session>,
-    workers: JoinSet<(u64, Option<MoreTasks>)>,
+    workers: JoinSet<(u64, Option<Feed>)>,
     last_id: u64,
     idle_tx: mpsc::UnboundedSender<(u64, u64)>,
     /// No more tasks will come from the dispatcher.
@@ -96,7 +96,7 @@ pub async fn run<S, F, W>(
 ) where
     S: TaskSource,
     F: Fn(Job) -> W,
-    W: Future<Output = Option<MoreTasks>> + Send + 'static,
+    W: Future<Output = Option<Feed>> + Send + 'static,
 {
     let (idle_tx, mut idle_rx) = mpsc::unbounded_channel();
     let mut sessions = Sessions {
@@ -118,7 +118,7 @@ pub async fn run<S, F, W>(
         if let Some(tx) = &tx {
             for (kind, waiting) in &mut waiting {
                 while *waiting < sessions.free(*kind) {
-                    dispatcher.wait_for_task(*kind, 0, tx);
+                    dispatcher.request_task(*kind, tx);
                     *waiting += 1;
                 }
             }
@@ -127,7 +127,7 @@ pub async fn run<S, F, W>(
         tokio::select! {
             _ = &mut shutdown, if tx.is_some() => tx = None,
             task = rx.recv(), if !sessions.closed => match task {
-                Some((_, task)) => {
+                Some(task) => {
                     let kind = task.response.kind();
                     for (_, waiting) in waiting.iter_mut().filter(|(k, _)| *k == kind) {
                         *waiting -= 1;
@@ -154,7 +154,7 @@ pub async fn run<S, F, W>(
 impl<F, W> Sessions<F>
 where
     F: Fn(Job) -> W,
-    W: Future<Output = Option<MoreTasks>> + Send + 'static,
+    W: Future<Output = Option<Feed>> + Send + 'static,
 {
     /// How many more tasks of a kind to ask for.
     fn free(&self, kind: TaskKind) -> usize {
@@ -218,15 +218,22 @@ where
             workflow,
         };
         let idle_tx = self.idle_tx.clone();
-        let queue = session.workflow.as_ref().map(|workflow| MoreTasks {
-            session: Uuid::new_v5(&self.settings.scope, format!("{workflow:?}").as_bytes()),
+        let queue = session.workflow.as_ref().map(|workflow| Feed {
+            purpose: Purpose::Own,
+            session: Some(Uuid::new_v5(
+                &self.settings.scope,
+                format!("{workflow:?}").as_bytes(),
+            )),
             tasks,
             taken: 1,
-            idle: Box::new(move |taken| {
-                let _ = idle_tx.send((id, taken));
-            }),
-            evicted: session.evict.clone(),
             ended: false,
+            tell: Box::new(move |event| {
+                if let Event::Idle { taken } = event {
+                    let _ = idle_tx.send((id, taken));
+                }
+            }),
+            retire: CancellationToken::new(),
+            evicted: session.evict.clone(),
         });
         info!(
             workflow_id = session.workflow_id(),
@@ -267,7 +274,7 @@ where
         }
     }
 
-    fn on_gone(&mut self, id: u64, queue: Option<MoreTasks>) {
+    fn on_gone(&mut self, id: u64, queue: Option<Feed>) {
         let session = self.sessions.iter().position(|s| s.id == id);
         // Not found if it was evicted, and then it was given no more tasks.
         let Some(session) = session.map(|index| self.sessions.swap_remove(index)) else {
@@ -400,9 +407,9 @@ mod tests {
 
     struct Worker {
         token: String,
-        more: Option<MoreTasks>,
+        more: Option<Feed>,
         room: Option<CancellationToken>,
-        end: oneshot::Sender<Option<MoreTasks>>,
+        end: oneshot::Sender<Option<Feed>>,
     }
 
     impl Worker {
@@ -415,7 +422,7 @@ mod tests {
 
         fn finish_tasks(&self) {
             let more = self.more.as_ref().unwrap();
-            (more.idle)(more.taken);
+            (more.tell)(Event::Idle { taken: more.taken });
         }
 
         fn exit(self) {

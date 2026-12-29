@@ -9,6 +9,7 @@ mod codec;
 mod config;
 mod dispatch;
 mod launcher;
+mod pool;
 mod server;
 mod session;
 mod tasks;
@@ -18,18 +19,14 @@ use clap::Parser;
 use config::{Config, Lifecycle};
 use dispatch::Dispatcher;
 use server::{Server, ServerOptions};
-use session::{Ctx, End, Handover, ShutdownSignal};
-use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use session::{Ctx, Feed};
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
 use tasks::TaskKind;
 use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 use workflow_sessions::{Job, Settings};
-
-/// Wait before a pool worker is restarted. Doubles up to the maximum while it keeps failing.
-const MIN_RESTART_DELAY: Duration = Duration::from_millis(500);
-const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -105,7 +102,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         server,
         dispatcher,
         namespace_info,
-        shutdown: ShutdownSignal::default(),
+        shutdown: Arc::default(),
     });
     tokio::spawn(watch_signals(ctx.clone()));
 
@@ -113,7 +110,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     match ctx.config.lifecycle {
         Lifecycle::Pool => {
             for _ in 0..ctx.config.pool_size() {
-                runners.spawn(keep_running(ctx.clone()));
+                runners.spawn(fill_place(ctx.clone()));
             }
         }
         Lifecycle::PerTask => {
@@ -140,17 +137,27 @@ async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keeps one place in the pool filled, until shutdown.
+async fn fill_place(ctx: Arc<Ctx>) {
+    let run_worker = |mut feed: Feed| {
+        let ctx = ctx.clone();
+        async move { session::run(&ctx, None, None, &mut feed).await }
+    };
+    let startup_timeout = ctx.config.startup_timeout;
+    pool::keep_running(&ctx.dispatcher, &ctx.shutdown, startup_timeout, run_worker).await;
+}
+
 /// Takes one task at a time and runs a worker process for it, until shutdown.
 async fn run_tasks(ctx: Arc<Ctx>, kind: TaskKind) {
     while !ctx.shutdown.is_requested() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        ctx.dispatcher.wait_for_task(kind, 0, &tx);
+        ctx.dispatcher.request_task(kind, &tx);
         // Only the dispatcher can still send, so this ends when it closes without a task.
         drop(tx);
-        let Some((_, task)) = rx.recv().await else {
+        let Some(task) = rx.recv().await else {
             return;
         };
-        session::run_for_task(&ctx, task).await;
+        session::run(&ctx, Some(task), None, &mut Feed::single()).await;
     }
 }
 
@@ -185,7 +192,9 @@ async fn run_sessions(ctx: Arc<Ctx>) {
     let run_worker = |mut job: Job| {
         let ctx = ctx.clone();
         async move {
-            session::run_assigned(&ctx, job.task, job.queue.as_mut(), job.room).await;
+            let mut single = Feed::single();
+            let feed = job.queue.as_mut().unwrap_or(&mut single);
+            session::run(&ctx, Some(job.task), job.room, feed).await;
             job.queue
         }
     };
@@ -196,47 +205,6 @@ async fn run_sessions(ctx: Arc<Ctx>) {
         run_worker,
     )
     .await;
-}
-
-/// Keeps one place in the pool filled: runs one worker process after another until shutdown.
-async fn keep_running(ctx: Arc<Ctx>) {
-    let mut delay = MIN_RESTART_DELAY;
-    // Workers that finish their tasks after another took their place.
-    let mut replaced = JoinSet::new();
-    let mut predecessor = None;
-    loop {
-        let started = tokio::time::Instant::now();
-        let handover = Handover::default();
-        let mut worker = JoinSet::new();
-        worker.spawn({
-            let (ctx, handover) = (ctx.clone(), handover.clone());
-            let predecessor = predecessor.clone();
-            async move { session::run_pooled(&ctx, handover, predecessor).await }
-        });
-        let end = tokio::select! {
-            end = worker.join_next() => end,
-            _ = handover.due.cancelled() => {
-                replaced.spawn(async move { worker.join_next().await });
-                predecessor = Some(handover);
-                delay = MIN_RESTART_DELAY;
-                continue;
-            }
-        };
-        if matches!(end, Some(Ok(End::ShutDown))) || ctx.shutdown.is_requested() {
-            break;
-        }
-        // A worker that ran for a while gets restarted at once; one that keeps dying backs off.
-        if started.elapsed() > Duration::from_secs(60) {
-            delay = MIN_RESTART_DELAY;
-        }
-        warn!(?delay, "Restarting the worker");
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = ctx.shutdown.requested() => break,
-        }
-        delay = (delay * 2).min(MAX_RESTART_DELAY);
-    }
-    replaced.join_all().await;
 }
 
 async fn watch_signals(ctx: Arc<Ctx>) {

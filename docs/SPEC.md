@@ -359,24 +359,24 @@ The rest is only about `"modal"` and `"openshell"`:
 
 ## 3. Polling and dispatch
 
-The proxy polls the server itself and hands each task to someone who waits for
-one: in `pool` mode a worker poll, in `per-task` mode a free place for another
-process, and in `per-session` mode a place for a session. Activities and
-Nexus are handled separately and by the same rules.
+The proxy polls the server itself and matches the tasks it gets with _task requests_.
+A task request means that there is room for one more task. The lifecycle decides when
+that is so: in `pool` mode there is a request for each open worker poll, in `per-task`
+mode for each free place for another process, and in `per-session` mode for each free
+place for a session. Activities and Nexus are handled separately and by the same rules.
 
-1. A task goes to whoever has waited longest. In `pool` mode that is the oldest
-   open worker poll across all processes. Which server poll returned the task
-   does not matter.
-2. The proxy opens a server poll only while more are waiting than there are open
-   server polls, up to `max_concurrent_polls`. It opens none while nobody waits,
-   so tasks stay on the task queue for other workers.
+1. A task goes to the oldest request. In `pool` mode that is the oldest open worker
+   poll across all processes. Which server poll returned the task does not matter.
+2. The proxy opens a server poll only while there are more requests than open server
+   polls, up to `max_concurrent_polls`. It opens none while there is no request, so
+   tasks stay on the task queue for other workers.
 3. Everything in a server poll comes from the proxy's configuration. Whatever a
    worker put into its poll is ignored.
 4. A worker poll is never answered with an empty response or with a server error.
    It waits until there is a task for it. Polls for a kind that is turned off
    wait until the worker exits.
 5. Server polls belong to the proxy, not to a worker process, and stay open when
-   a worker goes away. If such a poll returns a task while nobody waits, the task
+   a worker goes away. If such a poll returns a task while there is no request, the task
    is reported to the server as in section 6. The proxy keeps a task for later only in
    `per-session` mode, until the worker of its workflow ID can take it (2.4).
 6. A task that was matched to a worker poll but not sent before the worker was

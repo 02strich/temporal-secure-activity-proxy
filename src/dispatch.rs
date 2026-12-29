@@ -1,10 +1,11 @@
-//! Matches tasks the proxy polls from the server with whoever waits for one: polls that pool
-//! workers have open, or free slots for a process of its own per task.
+//! Matches tasks the proxy polls from the server with requests for a task. A request means that
+//! there is room for one more task. The lifecycles make them, and only they know what that room is:
+//! a free slot in a running worker, or a place for another worker.
 //!
-//! The dispatcher outlives worker processes. It polls the server only while something waits for a
-//! task, so a task is not taken from the server without room to run it. The one exception is a
-//! worker that goes away while server polls are open: a task such a poll returns with nobody
-//! waiting is given back to the server.
+//! The dispatcher outlives worker processes. It polls the server only while requests are open, so a
+//! task is not taken from the server without room to run it. The one exception is a request whose
+//! receiver goes away while server polls are open: a task such a poll returns with no request left
+//! is given back to the server.
 
 use crate::tasks::{InFlight, TaskKind};
 use std::{
@@ -79,9 +80,7 @@ pub trait TaskSource: Send + Sync + 'static {
     fn complete_polls(&self) -> impl Future<Output = bool> + Send;
 }
 
-/// Tasks for one waiting party, each with the id it waited with.
-pub type TaskSender = mpsc::UnboundedSender<(u64, Task)>;
-pub type TaskReceiver = mpsc::UnboundedReceiver<(u64, Task)>;
+pub type TaskSender = mpsc::UnboundedSender<Task>;
 
 pub struct Dispatcher<S> {
     source: S,
@@ -99,14 +98,14 @@ pub struct Dispatcher<S> {
 struct Lane {
     kind: TaskKind,
     state: Mutex<LaneState>,
-    /// Signalled when a worker poll starts to wait.
+    /// Signalled when there is a new request.
     demand: Notify,
 }
 
 #[derive(Default)]
 struct LaneState {
-    /// Whoever waits for a task, oldest first.
-    waiting: VecDeque<(u64, TaskSender)>,
+    /// Where the task for each open request goes, oldest first.
+    requests: VecDeque<TaskSender>,
     /// Pollers that have a server poll open or are backing off after one failed.
     polling: usize,
     /// No more tasks will come.
@@ -126,26 +125,30 @@ impl Lane {
         self.state.lock().expect("lane lock poisoned")
     }
 
-    /// Reserves the right to open one server poll, if a worker poll is not yet covered by one.
+    /// Reserves the right to open one server poll, if a request is not yet covered by one.
     fn claim(&self) -> bool {
         let mut state = self.state();
-        let wanted = state.polling < state.waiting.len();
+        state.requests.retain(|request| !request.is_closed());
+        let wanted = state.polling < state.requests.len();
         if wanted {
             state.polling += 1;
         }
         wanted
     }
 
-    /// Ends a claim and sends the task the poll returned to whoever has waited longest. Returns the
-    /// task if nobody waits.
+    /// Ends a claim and answers the oldest request with the task the poll returned. Returns the task
+    /// if there is no request.
     fn finish(&self, task: Option<Task>) -> Option<Task> {
         let mut state = self.state();
         state.polling -= 1;
-        let task = task?;
-        match state.waiting.pop_front() {
-            Some((call, worker)) => worker.send((call, task)).err().map(|e| e.0.1),
-            None => Some(task),
+        let mut task = task?;
+        while let Some(request) = state.requests.pop_front() {
+            match request.send(task) {
+                Ok(()) => return None,
+                Err(e) => task = e.0,
+            }
         }
+        Some(task)
     }
 }
 
@@ -178,32 +181,22 @@ impl<S: TaskSource> Dispatcher<S> {
         }
     }
 
-    /// Registers a wait for one task, which is sent to `worker` with `call`. For a kind that is not
-    /// enabled, none ever is. The registration keeps a clone of `worker` until the task is sent or
-    /// the dispatcher is closed.
-    pub fn wait_for_task(&self, kind: TaskKind, call: u64, worker: &TaskSender) {
+    /// Requests one task, which is sent to `to`. For a kind that is not enabled, none ever is. The
+    /// request keeps a clone of `to` until the task is sent or the dispatcher is closed. It is void
+    /// once the receiver is closed or dropped.
+    pub fn request_task(&self, kind: TaskKind, to: &TaskSender) {
         let lane = self.lane(kind);
         let mut state = lane.state();
         if state.closed {
             return;
         }
-        state.waiting.push_back((call, worker.clone()));
+        state.requests.push_back(to.clone());
         drop(state);
         lane.demand.notify_waiters();
     }
 
-    /// Forgets the polls of a worker process that is gone. Nothing is sent to it after this.
-    pub fn detach(&self, worker: &TaskSender) {
-        for lane in [&self.activity, &self.nexus] {
-            lane.state()
-                .waiting
-                .retain(|(_, waiting)| !waiting.same_channel(worker));
-        }
-    }
-
     /// Stops polling the server and waits for open polls to end. Tasks they still return are
-    /// dispatched as usual; after that all registered waits are dropped. Safe to call more than
-    /// once.
+    /// dispatched as usual; after that all open requests are dropped. Safe to call more than once.
     pub async fn close(&self) {
         self.closed
             .get_or_init(|| async {
@@ -222,7 +215,7 @@ impl<S: TaskSource> Dispatcher<S> {
                 for lane in [&self.activity, &self.nexus] {
                     let mut state = lane.state();
                     state.closed = true;
-                    state.waiting.clear();
+                    state.requests.clear();
                 }
             })
             .await;
@@ -364,41 +357,41 @@ mod tests {
         }
     }
 
-    async fn received(rx: &mut TaskReceiver) -> (u64, Vec<u8>) {
-        let (call, task) = timeout(Duration::from_secs(5), rx.recv())
+    async fn received(rx: &mut mpsc::UnboundedReceiver<Task>) -> Vec<u8> {
+        let task = timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("a task should be dispatched")
             .unwrap();
-        (call, task.response.token().to_vec())
+        task.response.token().to_vec()
     }
 
     #[tokio::test]
-    async fn polls_only_for_waiting_workers_and_up_to_the_limit() {
+    async fn polls_only_for_open_requests_and_up_to_the_limit() {
         let f = Fixture::new(2);
         let (tx, mut rx) = mpsc::unbounded_channel();
         f.assert_no_poll().await;
 
-        for call in 1..=3 {
-            f.dispatcher.wait_for_task(TaskKind::Activity, call, &tx);
+        for _ in 1..=3 {
+            f.dispatcher.request_task(TaskKind::Activity, &tx);
         }
         let first = f.next_poll().await;
         let _second = f.next_poll().await;
         f.assert_no_poll().await;
 
         first.send(Ok(Some(task("a", 60)))).unwrap();
-        assert_eq!(received(&mut rx).await, (1, b"a".to_vec()));
-        // Call 3 is now covered by the poller that became free; nothing waits beyond that.
+        assert_eq!(received(&mut rx).await, b"a".to_vec());
+        // The third request is now covered by the poller that became free; there is none beyond that.
         let third = f.next_poll().await;
         third.send(Ok(Some(task("b", 60)))).unwrap();
-        assert_eq!(received(&mut rx).await, (2, b"b".to_vec()));
+        assert_eq!(received(&mut rx).await, b"b".to_vec());
         f.assert_no_poll().await;
     }
 
     #[tokio::test]
-    async fn empty_poll_is_repeated_without_answering_the_worker() {
+    async fn empty_poll_is_repeated_without_answering_the_request() {
         let f = Fixture::new(1);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        f.dispatcher.wait_for_task(TaskKind::Activity, 1, &tx);
+        f.dispatcher.request_task(TaskKind::Activity, &tx);
         f.next_poll().await.send(Ok(None)).unwrap();
         f.next_poll()
             .await
@@ -407,38 +400,38 @@ mod tests {
         let poll = f.next_poll().await;
         assert!(rx.try_recv().is_err());
         poll.send(Ok(Some(task("a", 60)))).unwrap();
-        assert_eq!(received(&mut rx).await, (1, b"a".to_vec()));
+        assert_eq!(received(&mut rx).await, b"a".to_vec());
     }
 
     #[tokio::test]
-    async fn longest_waiting_worker_gets_the_task() {
+    async fn oldest_request_gets_the_task() {
         let f = Fixture::new(1);
         let (a_tx, mut a) = mpsc::unbounded_channel();
         let (b_tx, mut b) = mpsc::unbounded_channel();
-        for (call, worker) in [(1, &a_tx), (1, &b_tx), (2, &a_tx)] {
-            f.dispatcher.wait_for_task(TaskKind::Activity, call, worker);
+        for worker in [&a_tx, &b_tx, &a_tx] {
+            f.dispatcher.request_task(TaskKind::Activity, worker);
         }
         for token in ["first", "second", "third"] {
             f.next_poll().await.send(Ok(Some(task(token, 60)))).unwrap();
         }
-        assert_eq!(received(&mut a).await, (1, b"first".to_vec()));
-        assert_eq!(received(&mut b).await, (1, b"second".to_vec()));
-        assert_eq!(received(&mut a).await, (2, b"third".to_vec()));
+        assert_eq!(received(&mut a).await, b"first".to_vec());
+        assert_eq!(received(&mut b).await, b"second".to_vec());
+        assert_eq!(received(&mut a).await, b"third".to_vec());
     }
 
     #[tokio::test]
-    async fn task_nobody_waits_for_is_given_back() {
+    async fn task_without_a_request_is_given_back() {
         let f = Fixture::new(2);
-        let (gone, _gone_rx) = mpsc::unbounded_channel();
+        let (gone, gone_rx) = mpsc::unbounded_channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        f.dispatcher.wait_for_task(TaskKind::Activity, 1, &gone);
-        f.dispatcher.wait_for_task(TaskKind::Activity, 1, &tx);
+        f.dispatcher.request_task(TaskKind::Activity, &gone);
+        f.dispatcher.request_task(TaskKind::Activity, &tx);
         let (first, second) = (f.next_poll().await, f.next_poll().await);
-        f.dispatcher.detach(&gone);
+        drop(gone_rx);
 
-        // The other worker still waits and takes the first task. The second has no taker.
+        // The other request is still open and gets the first task. The second has no taker.
         first.send(Ok(Some(task("taken", 60)))).unwrap();
-        assert_eq!(received(&mut rx).await, (1, b"taken".to_vec()));
+        assert_eq!(received(&mut rx).await, b"taken".to_vec());
         second.send(Ok(Some(task("extra", 60)))).unwrap();
         let given_back = timeout(Duration::from_secs(5), async {
             f.given_back.lock().await.recv().await.unwrap()
@@ -453,8 +446,8 @@ mod tests {
     async fn close_dispatches_tasks_from_polls_the_server_completes() {
         let f = Fixture::new(2);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        f.dispatcher.wait_for_task(TaskKind::Activity, 1, &tx);
-        f.dispatcher.wait_for_task(TaskKind::Activity, 2, &tx);
+        f.dispatcher.request_task(TaskKind::Activity, &tx);
+        f.dispatcher.request_task(TaskKind::Activity, &tx);
         let (first, second) = (f.next_poll().await, f.next_poll().await);
 
         let server = async {
@@ -468,10 +461,10 @@ mod tests {
         })
         .await
         .expect("close should finish");
-        assert_eq!(received(&mut rx).await, (1, b"last".to_vec()));
-        f.dispatcher.wait_for_task(TaskKind::Activity, 3, &tx);
+        assert_eq!(received(&mut rx).await, b"last".to_vec());
+        f.dispatcher.request_task(TaskKind::Activity, &tx);
         f.assert_no_poll().await;
-        // Nothing holds on to the channel, so whoever still waits learns that no task will come.
+        // Nothing holds on to the channel, so whoever made a request learns that no task will come.
         drop(tx);
         assert!(rx.recv().await.is_none());
     }
@@ -480,7 +473,7 @@ mod tests {
     async fn close_cancels_polls_the_server_cannot_complete() {
         let f = Fixture::new(1);
         let (tx, _rx) = mpsc::unbounded_channel();
-        f.dispatcher.wait_for_task(TaskKind::Activity, 1, &tx);
+        f.dispatcher.request_task(TaskKind::Activity, &tx);
         let _never_answered = f.next_poll().await;
         let server = async {
             let supported = f.close_requests.lock().await.recv().await.unwrap();

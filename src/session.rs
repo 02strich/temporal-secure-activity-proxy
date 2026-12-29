@@ -1,9 +1,12 @@
 //! One worker process: start it, shake hands, and serve its calls until it exits or is killed.
+//!
+//! Which tasks it gets is up to the lifecycle that started it. The worker gets them through its
+//! [Feed], in every lifecycle.
 
 use crate::{
     codec::{read_frame, write_frame},
     config::Config,
-    dispatch::{Dispatcher, Response, Task, TaskReceiver, TaskSender},
+    dispatch::{Dispatcher, Response, Task},
     launcher::{Launched, Launcher, RunningWorker},
     server::Server,
     tasks::{InFlight, InFlightMap, TaskKind},
@@ -24,7 +27,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
     task::JoinSet,
-    time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at},
+    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, info_span, warn};
@@ -35,36 +38,66 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Time to kill a worker that does not exit when it is replaced, before it ends anyway.
 const RETIRE_MARGIN: Duration = Duration::from_secs(10);
-/// Time for a new worker to open its polls before the one it replaces stops getting tasks. Without
-/// an open worker poll, the proxy would have to give back what its server polls return.
-const HANDOVER_TIME: Duration = Duration::from_secs(1);
 
 /// A worker gets no more tasks from this long before one it has times out. The time is for the
 /// server to count from a bit earlier than the proxy.
 const HOLD_MARGIN: Duration = Duration::from_millis(500);
 
-/// How a pool worker that cannot run for much longer is replaced without a gap.
-#[derive(Clone, Default)]
-pub struct Handover {
-    /// Set when it is time to start the next worker.
-    pub due: CancellationToken,
-    /// Set when the next worker is ready.
-    successor_ready: CancellationToken,
-}
-
-/// Tasks for a worker that serves one workflow ID.
-pub struct MoreTasks {
-    /// Stands for the workflow ID. The same in every proxy that serves the same workers.
-    pub session: Uuid,
-    /// Ends when no more tasks will come. The worker then finishes those it has and exits.
+/// How a worker gets its tasks, and what it tells the lifecycle that started it.
+pub struct Feed {
+    /// Brings tasks. Ends when no more will come.
     pub tasks: mpsc::UnboundedReceiver<Task>,
+    /// Whether `tasks` has ended.
+    pub ended: bool,
     /// How many tasks the worker took so far, the one it was started for included.
     pub taken: u64,
-    /// Is told `taken` whenever the worker has finished all of them.
-    pub idle: Box<dyn Fn(u64) + Send>,
+    pub purpose: Purpose,
+    /// Stands for the workflow ID if the worker serves one. The same in every proxy that serves the
+    /// same workers.
+    pub session: Option<Uuid>,
+    /// Tells the lifecycle what happens to the worker.
+    pub tell: Box<dyn Fn(Event) + Send>,
+    /// Set when the worker must get no more tasks and exit once it has finished those it has.
+    pub retire: CancellationToken,
     /// Set when the worker has to make room for another. Only while it has no task.
     pub evicted: CancellationToken,
-    pub ended: bool,
+}
+
+impl Feed {
+    /// For a worker that gets only the task it is started for.
+    pub fn single() -> Self {
+        Self {
+            tasks: mpsc::unbounded_channel().1,
+            ended: true,
+            taken: 1,
+            purpose: Purpose::Own,
+            session: None,
+            tell: Box::new(|_| {}),
+            retire: CancellationToken::new(),
+            evicted: CancellationToken::new(),
+        }
+    }
+}
+
+/// Whose tasks a worker gets. That decides how it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// Any, each for a poll it has open. It is told to shut down as soon as no more will come. Tasks
+    /// that are still on their way when it is gone are reported as lost.
+    Any,
+    /// Those that belong to it, which can come before it polls for them. It is told to shut down
+    /// once it has finished them. Those it did not take stay in the feed, for the next worker.
+    Own,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The worker is ready. At `retire_at` it stops getting tasks, because the place it runs in ends.
+    Ready { retire_at: Option<Instant> },
+    /// The worker has another poll open, and so a free slot for a task of this kind.
+    Polled(TaskKind),
+    /// The worker has finished all tasks it has `taken`.
+    Idle { taken: u64 },
 }
 
 /// Everything a session needs that outlives one worker process.
@@ -74,7 +107,7 @@ pub struct Ctx {
     pub dispatcher: Arc<Dispatcher<Server>>,
     pub launcher: Arc<dyn Launcher>,
     pub namespace_info: DescribeNamespaceResponse,
-    pub shutdown: ShutdownSignal,
+    pub shutdown: Arc<ShutdownSignal>,
 }
 
 /// The proxy's own shutdown. The grace period runs from the signal for every worker.
@@ -111,81 +144,57 @@ pub enum End {
 
 type CallResult = Result<reply::Result, Status>;
 
-/// Runs a pool worker, which gets tasks as the dispatcher has them until it exits. It may take over
-/// from a `predecessor`.
-pub async fn run_pooled(ctx: &Ctx, handover: Handover, predecessor: Option<Handover>) -> End {
-    let limit = StartLimit {
-        ready_by: Instant::now() + ctx.config.startup_timeout,
-        // It has no task yet, so there is no reason to wait for it.
-        grace: Duration::ZERO,
+/// Runs a worker for the tasks that come through `feed` and, if there is one, the `first` task it is
+/// started for. Returns once the process is gone. The worker is started once `room` is set.
+pub async fn run(
+    ctx: &Ctx,
+    first: Option<Task>,
+    room: Option<CancellationToken>,
+    feed: &mut Feed,
+) -> End {
+    let ready_by = Instant::now() + ctx.config.startup_timeout;
+    let limit = match &first {
+        Some(task) => StartLimit {
+            // Starting the worker counts against the task's deadline.
+            ready_by: task
+                .inflight
+                .next_deadline()
+                .map_or(ready_by, |d| ready_by.min(d.into())),
+            grace: ctx.config.shutdown_grace,
+        },
+        None => StartLimit {
+            ready_by,
+            // It has no task yet, so there is no reason to wait for it.
+            grace: Duration::ZERO,
+        },
     };
-    match start(ctx, &limit, None, None, None).await {
+    let run_limit = first
+        .as_ref()
+        // Nobody knows how long more tasks will come.
+        .filter(|_| feed.ended)
+        .and_then(|task| task.inflight.time_left())
+        // After its task, the worker still has time to exit.
+        .map(|left| left + ctx.config.shutdown_grace);
+    match start(ctx, &limit, run_limit, room, feed).await {
         Ok((mut session, id)) => {
-            session.handover = handover;
-            session.predecessor = predecessor;
+            if let Some(task) = first {
+                session.accept(task);
+            }
             let span = info_span!("worker", id);
             session.run(limit).instrument(span).await
         }
         Err(end) => {
-            if let End::Lost(reason) = &end {
+            let reason = match &end {
+                End::Lost(reason) => reason,
+                End::ShutDown => "the proxy shut down before it started",
+            };
+            if let Some(task) = first {
+                let token = task.response.token().to_vec();
+                ctx.server.report_lost(token, task.inflight, reason).await;
+            } else if let End::Lost(reason) = &end {
                 warn!("Worker process lost: {reason}");
             }
             end
-        }
-    }
-}
-
-/// Runs a worker for one task and returns once the process is gone.
-pub async fn run_for_task(ctx: &Ctx, task: Task) {
-    run_assigned(ctx, task, None, None).await;
-}
-
-/// Runs a worker for `task` and, if there is a `queue`, those that come through it. Returns once
-/// the process is gone. Tasks that are left in the queue then were not touched. The worker is
-/// started once `room` is set.
-pub async fn run_assigned(
-    ctx: &Ctx,
-    task: Task,
-    queue: Option<&mut MoreTasks>,
-    room: Option<CancellationToken>,
-) {
-    let token = task.response.token().to_vec();
-    let ready_by = Instant::now() + ctx.config.startup_timeout;
-    let limit = StartLimit {
-        // Starting the worker counts against the task's deadline.
-        ready_by: task
-            .inflight
-            .next_deadline()
-            .map_or(ready_by, |d| ready_by.min(d.into())),
-        grace: ctx.config.shutdown_grace,
-    };
-    let run_limit = match &queue {
-        // Nobody knows how long tasks will come.
-        Some(_) => None,
-        // After its task, the worker still has time to exit.
-        None => task
-            .inflight
-            .time_left()
-            .map(|left| left + ctx.config.shutdown_grace),
-    };
-    let shared = queue.as_ref().map(|queue| queue.session);
-    match start(ctx, &limit, run_limit, room, shared).await {
-        Ok((mut session, id)) => {
-            session.inflight.insert(token, task.inflight);
-            session.assignment = Some(Assignment {
-                undelivered: VecDeque::from([task.response]),
-                polls: VecDeque::new(),
-                queue,
-            });
-            let span = info_span!("worker", id);
-            session.run(limit).instrument(span).await;
-        }
-        Err(end) => {
-            let reason = match end {
-                End::Lost(reason) => reason,
-                End::ShutDown => "the proxy shut down before it started".to_string(),
-            };
-            ctx.server.report_lost(token, task.inflight, &reason).await;
         }
     }
 }
@@ -212,21 +221,20 @@ impl StartLimit {
     }
 }
 
-/// Launches a worker that may run for `run_limit`, once `room` is set if there is one. Workers of
-/// other proxies that belong to the same session, `shared`, can be in the same sandbox. Returns the
+/// Launches a worker that may run for `run_limit`, once `room` is set if there is one. Returns the
 /// worker's session and the id to log it under.
 async fn start<'a>(
     ctx: &'a Ctx,
     limit: &StartLimit,
     run_limit: Option<Duration>,
     room: Option<CancellationToken>,
-    shared: Option<Uuid>,
+    feed: &'a mut Feed,
 ) -> Result<(Session<'a>, String), End> {
     let launch = async {
         if let Some(room) = room {
             room.cancelled().await;
         }
-        ctx.launcher.launch(run_limit, shared).await
+        ctx.launcher.launch(run_limit, feed.session).await
     };
     let Launched {
         id,
@@ -247,8 +255,6 @@ async fn start<'a>(
     let (in_tx, in_rx) = mpsc::channel(64);
     tokio::spawn(read_loop(output, in_tx));
 
-    let (tasks_tx, tasks_rx) = mpsc::unbounded_channel();
-
     let session = Session {
         ctx,
         worker,
@@ -256,10 +262,9 @@ async fn start<'a>(
         in_rx,
         input_open: true,
         inflight: InFlightMap::new(),
-        assignment: None,
-        tasks_tx,
-        tasks_rx,
-        closing: JoinSet::new(),
+        feed,
+        undelivered: VecDeque::new(),
+        polls: VecDeque::new(),
         calls: JoinSet::new(),
         reports: JoinSet::new(),
         told_to_exit: false,
@@ -267,53 +272,18 @@ async fn start<'a>(
         retire_at: ends_at
             .filter(|_| run_limit.is_none())
             .map(|end| end - ctx.config.shutdown_grace - RETIRE_MARGIN),
-        retiring: false,
-        handover: Handover::default(),
-        predecessor: None,
         drain_deadline: None,
     };
     Ok((session, id))
 }
 
-/// What a worker is there for that does not serve the dispatcher.
-struct Assignment<'a> {
-    /// Tasks the worker has not polled for yet.
-    undelivered: VecDeque<Response>,
-    /// Polls of the worker that wait for a task.
-    polls: VecDeque<(u64, TaskKind)>,
-    /// Brings more tasks. Without it, the worker runs for a single one.
-    queue: Option<&'a mut MoreTasks>,
-}
-
-impl Assignment<'_> {
-    /// The next poll that can be answered, with its answer.
-    fn next_delivery(&mut self) -> Option<(u64, Response)> {
-        let (poll, task) = self
-            .polls
-            .iter()
-            .enumerate()
-            .find_map(|(poll, (_, kind))| {
-                let task = self.undelivered.iter().position(|r| r.kind() == *kind)?;
-                Some((poll, task))
-            })?;
-        let (id, _) = self.polls.remove(poll)?;
-        Some((id, self.undelivered.remove(task)?))
-    }
-}
-
-/// The next task from the queue of an assignment. `None` when it ended. Waits forever if there is
-/// none to wait for, and from `hold_at` on.
-async fn next_queued(
-    assignment: &mut Option<Assignment<'_>>,
-    hold_at: Option<Instant>,
-) -> Option<Task> {
-    let Some(queue) = assignment.as_mut().and_then(|a| a.queue.as_mut()) else {
-        return std::future::pending().await;
-    };
+/// The next task from a feed. `None` when it ended. Waits forever if it had ended before, and from
+/// `hold_at` on.
+async fn next_task(feed: &mut Feed, hold_at: Option<Instant>) -> Option<Task> {
     tokio::select! {
         biased;
         _ = sleep_until(hold_at.unwrap_or_else(Instant::now)), if hold_at.is_some() => {}
-        task = queue.tasks.recv(), if !queue.ended => return task,
+        task = feed.tasks.recv(), if !feed.ended => return task,
         else => {}
     }
     std::future::pending().await
@@ -327,24 +297,18 @@ struct Session<'a> {
     in_rx: mpsc::Receiver<Frame>,
     input_open: bool,
     inflight: InFlightMap,
-    /// Set if the worker runs for certain tasks instead of serving the dispatcher.
-    assignment: Option<Assignment<'a>>,
-    /// Given to the dispatcher with each poll of this worker.
-    tasks_tx: TaskSender,
-    tasks_rx: TaskReceiver,
-    /// Set while the dispatcher closes, before the worker is told to shut down.
-    closing: JoinSet<()>,
+    feed: &'a mut Feed,
+    /// Tasks the worker has not polled for yet. They are in flight already.
+    undelivered: VecDeque<Response>,
+    /// Polls of the worker that wait for a task, oldest first.
+    polls: VecDeque<(u64, TaskKind)>,
     /// Heartbeats and responses forwarded to the server.
     calls: JoinSet<(u64, CallResult)>,
     /// Failures the host reports itself for tasks of a lost worker.
     reports: JoinSet<()>,
     told_to_exit: bool,
-    /// When the worker has to stop getting tasks, because it cannot run for much longer. That
-    /// happens earlier if another worker is ready to take over.
+    /// When the worker has to stop getting tasks, because it cannot run for much longer.
     retire_at: Option<Instant>,
-    retiring: bool,
-    handover: Handover,
-    predecessor: Option<Handover>,
     drain_deadline: Option<Instant>,
 }
 
@@ -359,27 +323,12 @@ impl Session<'_> {
         if let Err(end) = self.handshake(limit).await {
             return end;
         }
-        if let Some(predecessor) = &self.predecessor {
-            predecessor.successor_ready.cancel();
-        }
+        (self.feed.tell)(Event::Ready {
+            retire_at: self.retire_at,
+        });
         let ctx = self.ctx;
-        let handover = self.handover.clone();
-        // Only a pool needs another worker before there is a task for it.
-        let handover_at = self
-            .retire_at
-            .filter(|_| self.assignment.is_none())
-            .map(|at| at - ctx.config.startup_timeout);
-        let evicted = self
-            .assignment
-            .as_ref()
-            .and_then(|a| a.queue.as_ref())
-            .map(|queue| queue.evicted.clone())
-            .unwrap_or_default();
-        let taken_over = async {
-            handover.successor_ready.cancelled().await;
-            sleep(HANDOVER_TIME).await;
-        };
-        tokio::pin!(taken_over);
+        let evicted = self.feed.evicted.clone();
+        let retire = self.feed.retire.clone();
         let mut tick = interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -396,24 +345,18 @@ impl Session<'_> {
                         self.input_open = false;
                     }
                 },
-                Some((id, task)) = self.tasks_rx.recv() => self.on_task(id, task),
-                // What still comes when the worker is about to exit stays in the queue.
-                task = next_queued(&mut self.assignment, hold_at), if !self.told_to_exit => {
-                    self.on_queued(task);
-                }
+                // What still comes when the worker is about to exit stays in the feed.
+                task = next_task(self.feed, hold_at), if !self.told_to_exit => self.on_task(task),
                 _ = evicted.cancelled() => {
                     info!("Ending the worker to make room for another");
                     let _ = self.kill("another worker needs its place").await;
                     return End::ShutDown;
                 }
-                Some(_) = self.closing.join_next(), if !self.closing.is_empty() => {
-                    self.shut_down_worker();
-                }
                 Some(done) = self.calls.join_next(), if !self.calls.is_empty() => {
                     if let Ok((id, result)) = done {
                         self.reply(id, result);
                     }
-                    self.check_assignment();
+                    self.check_finished();
                 }
                 _ = tick.tick() => {
                     let now = StdInstant::now();
@@ -428,21 +371,10 @@ impl Session<'_> {
                     }
                 }
                 at = ctx.shutdown.requested(), if self.drain_deadline.is_none() => {
+                    // The lifecycle ends the feed, and only then the worker is told to exit.
                     self.drain_deadline = Some(at + ctx.config.shutdown_grace);
-                    // A worker with an assignment is told to exit once that is done, as always.
-                    if self.assignment.is_none() {
-                        self.finish_polls();
-                    }
                 }
-                _ = sleep_until(handover_at.unwrap_or_else(Instant::now)),
-                    if handover_at.is_some() && !handover.due.is_cancelled() =>
-                {
-                    info!("Starting another worker, because the place this one runs in ends soon");
-                    handover.due.cancel();
-                }
-                _ = &mut taken_over, if !self.retiring && self.drain_deadline.is_none() => {
-                    self.retire();
-                }
+                _ = retire.cancelled(), if self.drain_deadline.is_none() => self.retire(),
                 _ = sleep_until(self.retire_at.unwrap_or_else(Instant::now)),
                     if self.retire_at.is_some() && self.drain_deadline.is_none() =>
                 {
@@ -604,22 +536,20 @@ impl Session<'_> {
     }
 
     fn on_poll(&mut self, id: u64, kind: TaskKind) {
-        if self.retiring {
+        if self.told_to_exit {
             return; // As with every poll nobody has a task for, the worker drops it when it exits.
         }
-        match &mut self.assignment {
-            None => self.ctx.dispatcher.wait_for_task(kind, id, &self.tasks_tx),
-            // Polls without a task stay open until the worker exits.
-            Some(assignment) => {
-                assignment.polls.push_back((id, kind));
-                self.deliver();
-            }
-        }
+        self.polls.push_back((id, kind));
+        (self.feed.tell)(Event::Polled(kind));
+        self.deliver();
     }
 
-    /// From when on the worker gets no tasks from its queue, because one it has is out of time. If
-    /// that does not end within the grace period the worker is killed, with all its tasks.
+    /// From when on the worker gets none of its own tasks, because one it has is out of time. If that
+    /// does not end within the grace period the worker is killed, with all its tasks.
     fn hold_at(&self) -> Option<Instant> {
+        if self.feed.purpose == Purpose::Any {
+            return None; // Nobody else would get a task that is held here.
+        }
         let deadline = self.inflight.values().filter_map(InFlight::next_deadline);
         let early = self.ctx.config.timeout_grace + HOLD_MARGIN;
         let now = Instant::now();
@@ -628,77 +558,73 @@ impl Session<'_> {
             .map(|d| Instant::from(d).checked_sub(early).unwrap_or(now))
     }
 
-    /// Answers polls of a worker that has an assignment, as far as there are tasks.
+    /// Answers polls of the worker, as far as there are tasks.
     fn deliver(&mut self) {
-        while let Some((id, response)) =
-            self.assignment.as_mut().and_then(Assignment::next_delivery)
-        {
-            self.hand_over(id, response);
+        while let Some((id, response)) = self.next_delivery() {
+            if let Some(task) = self.inflight.get(response.token()) {
+                debug!(task = %task.label, "Handing task to worker");
+            }
+            let result = match response {
+                Response::Activity(t) => reply::Result::PollActivityTask(*t),
+                Response::Nexus(t) => reply::Result::PollNexusTask(*t),
+            };
+            self.reply(id, Ok(result));
         }
     }
 
-    /// Takes a task from the queue of the assignment, or learns that it ended.
-    fn on_queued(&mut self, task: Option<Task>) {
-        let Some(assignment) = &mut self.assignment else {
-            return;
+    /// The oldest poll that can be answered, with its answer.
+    fn next_delivery(&mut self) -> Option<(u64, Response)> {
+        let (poll, task) = self
+            .polls
+            .iter()
+            .enumerate()
+            .find_map(|(poll, (_, kind))| {
+                let task = self.undelivered.iter().position(|r| r.kind() == *kind)?;
+                Some((poll, task))
+            })?;
+        let (id, _) = self.polls.remove(poll)?;
+        Some((id, self.undelivered.remove(task)?))
+    }
+
+    /// Takes responsibility for a task, which the worker gets when it polls for it.
+    fn accept(&mut self, task: Task) {
+        self.inflight
+            .insert(task.response.token().to_vec(), task.inflight);
+        self.undelivered.push_back(task.response);
+    }
+
+    /// Takes a task from the feed, or learns that it ended.
+    fn on_task(&mut self, task: Option<Task>) {
+        let Some(task) = task else {
+            self.feed.ended = true;
+            return match self.feed.purpose {
+                Purpose::Any => self.shut_down_worker(),
+                Purpose::Own => self.check_finished(),
+            };
         };
-        let Some(queue) = &mut assignment.queue else {
-            return;
-        };
-        match task {
-            Some(task) => {
-                queue.taken += 1;
-                if task.is_expired() {
-                    // It would only get the worker killed.
-                    warn!(task = %task.inflight.label, "Dropping a task that timed out while it waited");
-                    return self.check_assignment();
-                }
-                self.inflight
-                    .insert(task.response.token().to_vec(), task.inflight);
-                assignment.undelivered.push_back(task.response);
-                self.deliver();
-            }
-            None => {
-                queue.ended = true;
-                self.check_assignment();
-            }
+        self.feed.taken += 1;
+        // Only its own tasks can have waited here. One that did for too long would only get the worker
+        // killed.
+        if self.feed.purpose == Purpose::Own && task.is_expired() {
+            warn!(task = %task.inflight.label, "Dropping a task that timed out while it waited");
+            return self.check_finished();
         }
+        self.accept(task);
+        self.deliver();
     }
 
     /// Once the worker has finished its tasks, tells it to exit unless more can come.
-    fn check_assignment(&mut self) {
-        let Some(assignment) = &self.assignment else {
-            return;
-        };
+    fn check_finished(&mut self) {
         if self.told_to_exit || !self.inflight.is_empty() || !self.calls.is_empty() {
             return;
         }
-        if let Some(queue) = &assignment.queue
-            && !queue.ended
-        {
-            return (queue.idle)(queue.taken);
+        if self.feed.ended {
+            self.shut_down_worker();
+        } else {
+            (self.feed.tell)(Event::Idle {
+                taken: self.feed.taken,
+            });
         }
-        self.shut_down_worker();
-        let deadline = Instant::now() + self.ctx.config.shutdown_grace;
-        self.drain_deadline = Some(self.drain_deadline.map_or(deadline, |d| d.min(deadline)));
-    }
-
-    fn on_task(&mut self, id: u64, task: Task) {
-        self.inflight
-            .insert(task.response.token().to_vec(), task.inflight);
-        self.hand_over(id, task.response);
-    }
-
-    /// Answers a poll of the worker with a task that is in flight.
-    fn hand_over(&self, id: u64, response: Response) {
-        if let Some(task) = self.inflight.get(response.token()) {
-            debug!(task = %task.label, "Handing task to worker");
-        }
-        let result = match response {
-            Response::Activity(t) => reply::Result::PollActivityTask(*t),
-            Response::Nexus(t) => reply::Result::PollNexusTask(*t),
-        };
-        self.reply(id, Ok(result));
     }
 
     /// Removes a task the worker is reporting, if it holds a task of that kind with that token.
@@ -709,32 +635,31 @@ impl Session<'_> {
         }
     }
 
-    /// Stops polling first and tells the worker to shut down only afterwards, so that a task the
-    /// server hands out in the meantime still finds an open worker poll.
-    fn finish_polls(&mut self) {
-        info!("Finishing open server polls");
-        let dispatcher = self.ctx.dispatcher.clone();
-        self.closing.spawn(async move { dispatcher.close().await });
-    }
-
     /// Gives this worker no more tasks and lets it finish those it has. Other workers go on.
     fn retire(&mut self) {
-        self.retiring = true;
-        self.drain_deadline = Some(Instant::now() + self.ctx.config.shutdown_grace);
-        self.ctx.dispatcher.detach(&self.tasks_tx);
-        self.shut_down_worker();
+        self.limit_drain();
+        match self.feed.purpose {
+            // Voids its open requests. It still gets the tasks that are on their way, and then the
+            // feed ends.
+            Purpose::Any => self.feed.tasks.close(),
+            Purpose::Own => self.shut_down_worker(),
+        }
     }
 
     fn shut_down_worker(&mut self) {
-        while let Ok((id, task)) = self.tasks_rx.try_recv() {
-            self.on_task(id, task);
-        }
         info!(
             in_flight = self.inflight.len(),
             "Asking the worker to finish its tasks and exit"
         );
         self.told_to_exit = true;
         self.send(frame::Kind::Shutdown(Shutdown {}));
+        self.limit_drain();
+    }
+
+    /// Starts the grace period, unless one runs already.
+    fn limit_drain(&mut self) {
+        let deadline = Instant::now() + self.ctx.config.shutdown_grace;
+        self.drain_deadline = Some(self.drain_deadline.map_or(deadline, |d| d.min(deadline)));
     }
 
     fn send(&self, kind: frame::Kind) {
@@ -778,10 +703,11 @@ impl Session<'_> {
     /// land.
     async fn finish(mut self, end: &End) {
         self.out_tx = None;
-        self.ctx.dispatcher.detach(&self.tasks_tx);
-        while let Ok((_, task)) = self.tasks_rx.try_recv() {
-            self.inflight
-                .insert(task.response.token().to_vec(), task.inflight);
+        if self.feed.purpose == Purpose::Any {
+            self.feed.tasks.close();
+            while let Ok(task) = self.feed.tasks.try_recv() {
+                self.accept(task);
+            }
         }
         self.fail_inflight("it was gone before it got the task");
         if let End::Lost(reason) = end {

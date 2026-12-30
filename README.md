@@ -8,8 +8,8 @@ tasks it was given, kills it when a task runs past its timeout, and restarts it.
 
 [docs/SPEC.md](docs/SPEC.md) describes the behavior in full.
 
-**The sandbox is off by default.** Turn it on for code you do not trust, see
-[Sandbox](#sandbox) below. Section 8 of the spec lists what it does not cover.
+**Pick a sandbox for code you do not trust.** The config file has to name one, or say
+`"none"`, see [Sandbox](#sandbox) below. Section 8 of the spec lists what it does not cover.
 
 ## Build
 
@@ -27,11 +27,14 @@ cargo build --release
 temporal-secure-activity-proxy --config proxy.toml
 ```
 
-The config file says what to serve and which worker to run:
+The config file says what to serve, which worker to run and what confines it:
 
 ```toml
 task_queue = "untrusted"
 command = ["python", "-u", "worker.py"]
+
+[sandbox]
+type = "none" # only for code you trust
 ```
 
 The worker does not see the proxy's environment, only `PATH`, `HOME`, `TMPDIR`,
@@ -106,8 +109,8 @@ Logs go to stderr; `RUST_LOG` sets the level.
 
 ## Sandbox
 
-A `[sandbox]` section at the end of the config file confines the worker. `type` is
-required, the proxy does not choose for you:
+The `[sandbox]` section at the end of the config file says what confines the worker. It
+and its `type` are required:
 
 | `type`           | Workers run                                 | Needs                                            |
 | ---------------- | ------------------------------------------- | ------------------------------------------------ |
@@ -115,6 +118,7 @@ required, the proxy does not choose for you:
 | `"bubblewrap"`   | on this machine, Linux                      | `bwrap` and permission to create user namespaces |
 | `"modal"`        | in the cloud, on [Modal](https://modal.com) | a Modal account and an image with the worker     |
 | `"openshell"`    | where the [OpenShell](https://github.com/ai-openshell/openshell) gateway runs them | a running gateway and an image with the worker |
+| `"none"`         | on this machine, with nothing to confine them | nothing. Only for code you trust |
 
 Sections 2.5 to 2.10 of the [spec](docs/SPEC.md#25-sandbox) have all settings.
 

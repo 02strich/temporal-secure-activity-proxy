@@ -29,8 +29,10 @@ pub enum Lifecycle {
 
 /// What confines the workers. The proxy never picks one itself, not even by operating system.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SandboxConfig {
+    /// Nothing. Has braces because serde ignores unknown settings of a variant without them.
+    None {},
     /// The sandbox of macOS.
     SandboxExec(LocalSandbox),
     /// `bwrap` on Linux.
@@ -237,8 +239,8 @@ pub struct Config {
     /// Names of the proxy's environment variables that the worker gets. It gets no others.
     /// See [Config::pass_env()] for the default.
     pass_env: Option<Vec<String>>,
-    /// Without it, workers are not confined.
-    pub sandbox: Option<SandboxConfig>,
+    /// Required, so that nobody runs workers unconfined by accident.
+    pub sandbox: SandboxConfig,
 
     #[serde(default)]
     pub lifecycle: Lifecycle,
@@ -283,7 +285,7 @@ impl Config {
         match (&self.pass_env, &self.sandbox) {
             (Some(names), _) => names.clone(),
             // This machine's paths mean nothing on another.
-            (None, Some(SandboxConfig::Modal(_) | SandboxConfig::Openshell(_))) => vec![],
+            (None, SandboxConfig::Modal(_) | SandboxConfig::Openshell(_)) => vec![],
             // What common programs need to be found and to run, and nothing likely to be a secret.
             (None, _) => ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"]
                 .map(String::from)
@@ -347,12 +349,12 @@ impl Config {
             );
         }
         match &config.sandbox {
-            None => {}
-            Some(SandboxConfig::SandboxExec(local) | SandboxConfig::Bubblewrap(local)) => {
+            SandboxConfig::None {} => {}
+            SandboxConfig::SandboxExec(local) | SandboxConfig::Bubblewrap(local) => {
                 local.check(&config)?
             }
-            Some(SandboxConfig::Modal(modal)) => modal.check(&config)?,
-            Some(SandboxConfig::Openshell(openshell)) => openshell.check(&config)?,
+            SandboxConfig::Modal(modal) => modal.check(&config)?,
+            SandboxConfig::Openshell(openshell) => openshell.check(&config)?,
         }
         ensure!(
             config.activities || config.nexus,
@@ -436,12 +438,14 @@ mod tests {
         command = ["python", "worker.py"]
     "#;
 
+    const UNCONFINED: &str = "sandbox.type = \"none\"";
+
     const SANDBOX: &str = "[sandbox]\ntype = \"bubblewrap\"";
 
     #[test]
     fn optional_settings_override_defaults() {
         let config = Config::parse(&format!(
-            "{REQUIRED}\nnexus = false\ntimeout_grace = \"1.5s\""
+            "{REQUIRED}\n{UNCONFINED}\nnexus = false\ntimeout_grace = \"1.5s\""
         ))
         .unwrap();
         assert!(config.activities && !config.nexus);
@@ -458,7 +462,7 @@ mod tests {
             (NAME.to_string(), false),
             (VERSION.to_string(), false),
         ] {
-            let config = Config::parse(&format!("{REQUIRED}\n{extra}"));
+            let config = Config::parse(&format!("{REQUIRED}\n{UNCONFINED}\n{extra}"));
             assert_eq!(config.is_ok(), ok, "{extra:?}");
         }
     }
@@ -491,7 +495,7 @@ mod tests {
             ("max_concurrent_tasks = 3", None),
             ("pool_size = 0", None),
         ] {
-            let config = Config::parse(&format!("{REQUIRED}\n{extra}"));
+            let config = Config::parse(&format!("{REQUIRED}\n{UNCONFINED}\n{extra}"));
             assert_eq!(config.ok().map(|c| c.lifecycle), want, "{extra:?}");
         }
     }
@@ -507,7 +511,7 @@ mod tests {
         const PER_TASK: &str = "lifecycle = \"per-task\"";
         let config = parse(&format!("{REQUIRED_MODAL}\ncpu = 2"), PER_TASK).unwrap();
         assert!(config.pass_env().is_empty());
-        let Some(SandboxConfig::Modal(modal)) = config.sandbox else {
+        let SandboxConfig::Modal(modal) = config.sandbox else {
             panic!("not Modal");
         };
         assert_eq!((modal.cpu, modal.network), (2.0, false));
@@ -557,7 +561,7 @@ mod tests {
         let network = "network = [\"api.example.com:443\", \"[2001:db8::1]:80\"]";
         let config = parse(&format!("{GATEWAY}\n{IMAGE}\n{network}"), "").unwrap();
         assert!(config.pass_env().is_empty());
-        let Some(SandboxConfig::Openshell(openshell)) = config.sandbox else {
+        let SandboxConfig::Openshell(openshell) = config.sandbox else {
             panic!("not OpenShell");
         };
         assert_eq!(openshell.workspace, "default");
@@ -613,17 +617,32 @@ mod tests {
     #[test]
     fn refuses_incomplete_or_unknown_settings() {
         for (text, want) in [
-            (REQUIRED.replace("\"untrusted\"", "\"\""), "task_queue"),
+            (
+                format!(
+                    "{}\n{UNCONFINED}",
+                    REQUIRED.replace("\"untrusted\"", "\"\"")
+                ),
+                "task_queue",
+            ),
             (
                 REQUIRED.replace("task_queue = \"untrusted\"", ""),
                 "task_queue",
             ),
-            (REQUIRED.replace("\"python\", \"worker.py\"", ""), "command"),
+            (
+                format!(
+                    "{}\n{UNCONFINED}",
+                    REQUIRED.replace("\"python\", \"worker.py\"", "")
+                ),
+                "command",
+            ),
             (format!("{REQUIRED}\naddress = \"x:7233\""), "address"),
             (format!("{REQUIRED}\ntimeout_grace = \"soon\""), "soon"),
-            (format!("{REQUIRED}\npass_env = [\"LC_*\"]"), "LC_*"),
             (
-                format!("{REQUIRED}\npass_env = [\"TEMPORAL_API_KEY\"]"),
+                format!("{REQUIRED}\n{UNCONFINED}\npass_env = [\"LC_*\"]"),
+                "LC_*",
+            ),
+            (
+                format!("{REQUIRED}\n{UNCONFINED}\npass_env = [\"TEMPORAL_API_KEY\"]"),
                 "TEMPORAL_API_KEY",
             ),
             (
@@ -639,13 +658,18 @@ mod tests {
                 format!("{}\n{SANDBOX}", REQUIRED.replace("python", "bin/python")),
                 "bin/python",
             ),
+            (REQUIRED.to_string(), "missing field `sandbox`"),
+            (
+                format!("{REQUIRED}\n[sandbox]\ntype = \"none\"\nnetwork = true"),
+                "unknown field `network`",
+            ),
             (format!("{REQUIRED}\n[sandbox]\nnetwork = true"), "type"),
             (
                 format!("{REQUIRED}\n[sandbox]\ntype = \"auto\""),
                 "bubblewrap",
             ),
             (
-                format!("{REQUIRED}\nactivities = false\nnexus = false"),
+                format!("{REQUIRED}\n{UNCONFINED}\nactivities = false\nnexus = false"),
                 "nothing to do",
             ),
         ] {

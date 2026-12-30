@@ -32,7 +32,7 @@ such as `"500ms"`, `"5s"` or `"2m"`.
 | `task_queue`            | required                      | Task queue to serve.                                                                                                     |
 | `command`               | required                      | Worker program and arguments, as a list. Not run through a shell. Relative paths start at the proxy's working directory. |
 | `pass_env`              | see 2.1                       | Names of the environment variables the worker gets, as a list. Replaces the default list.                                |
-| `[sandbox]`             | none                          | Section that confines the worker (2.5). Without it the worker is a plain child process.                                  |
+| `[sandbox]`             | required                      | Section that says what confines the worker (2.5).                                                                        |
 | `lifecycle`             | `"pool"`                      | `"pool"`: long-lived worker processes (2.2). `"per-task"`: one for each task (2.3). `"per-session"`: one for each workflow ID (2.4). |
 | `pool_size`             | `1`                           | Number of worker processes. Only with `lifecycle = "pool"`.                                                              |
 | `max_concurrent_tasks`  | `10`                          | Most tasks at once, for each of activities and Nexus. Only with `lifecycle = "per-task"`.                                |
@@ -188,7 +188,7 @@ cannot tell whether there are others.
 
 ### 2.5 Sandbox
 
-A `[sandbox]` section in the config file confines every worker, in every
+The `[sandbox]` section in the config file says what confines every worker, in every
 lifecycle. Its `type` names one of these, and the other settings depend on it:
 
 | `type`           | Workers run                   | Section |
@@ -197,11 +197,15 @@ lifecycle. Its `type` names one of these, and the other settings depend on it:
 | `"bubblewrap"`   | on the proxy's machine, Linux | 2.7     |
 | `"modal"`        | in the cloud, on Modal        | 2.8     |
 | `"openshell"`    | where an OpenShell gateway is | 2.9     |
+| `"none"`         | on the proxy's machine        |         |
 
-1. The proxy uses the type the config file names and without the section it runs
-   workers unconfined, on every system.
+1. The proxy uses the type the config file names, on every system. Without the section
+   or without a type it exits with an error, so nobody runs workers unconfined by
+   accident.
 2. The proxy tries the sandbox once at startup. If it does not work the proxy exits
    with an error. It never falls back to another sandbox or to none.
+3. With `"none"` the worker is a plain child process that nothing confines (8). It has
+   no other settings, and the proxy logs a warning at startup.
 
 What the sandbox types have in common is in 2.10.
 
@@ -440,9 +444,9 @@ A second signal makes the proxy exit at once with status 130.
 
 ## 8. Not covered yet
 
-- **No sandbox by default:** without a `[sandbox]` section the worker can use the
-  network and read any file the proxy's user can, including `temporal.toml` and
-  TLS keys, and it can look up the proxy's environment.
+- **Nothing confines a worker with `type = "none"`:** it can use the
+  network and read any file the proxy's user can, including `temporal.toml` and TLS
+  keys, and it can look up the proxy's environment.
 - **Nexus callers choose the session:** with `"per-session"`, whoever can call the
   Nexus endpoint directly can name any workflow in the link and get into its session
   (2.4). To do: see whether the proxy can check that the link is genuine.

@@ -16,7 +16,7 @@ mod tasks;
 mod workflow_sessions;
 
 use clap::Parser;
-use config::{Config, Lifecycle};
+use config::{Config, Lifecycle, SandboxConfig};
 use dispatch::Dispatcher;
 use server::{Server, ServerOptions};
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
@@ -58,8 +58,8 @@ async fn main() -> ExitCode {
 async fn run(args: Args) -> anyhow::Result<()> {
     let config = Config::load(&args.config)?;
     let launcher = launcher::from_config(&config).await?;
-    if config.sandbox.is_none() {
-        warn!("Workers are not sandboxed: the config file has no [sandbox] section");
+    if matches!(config.sandbox, SandboxConfig::None {}) {
+        warn!("Workers are not sandboxed: the config file says type = \"none\"");
     }
     let (server, mut namespace_info) = Server::connect(ServerOptions {
         task_queue: config.task_queue.clone(),

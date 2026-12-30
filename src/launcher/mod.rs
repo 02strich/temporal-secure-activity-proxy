@@ -92,19 +92,19 @@ pub async fn from_config(config: &Config) -> anyhow::Result<Arc<dyn Launcher>> {
             .collect(),
     };
     Ok(match &config.sandbox {
-        None => Arc::new(ProcessLauncher(worker)),
-        Some(SandboxConfig::SandboxExec(sandbox)) => {
+        SandboxConfig::None {} => Arc::new(ProcessLauncher(worker)),
+        SandboxConfig::SandboxExec(sandbox) => {
             Arc::new(local(worker, sandbox, SandboxExecLauncher::new).await?)
         }
-        Some(SandboxConfig::Bubblewrap(sandbox)) => {
+        SandboxConfig::Bubblewrap(sandbox) => {
             let new = |program, sandbox| Ok(BubblewrapLauncher::new(program, sandbox));
             Arc::new(local(worker, sandbox, new).await?)
         }
         // These try themselves out when they connect.
-        Some(SandboxConfig::Modal(modal)) => {
+        SandboxConfig::Modal(modal) => {
             Arc::new(ModalLauncher::connect(worker, modal.clone(), config.min_time_left()).await?)
         }
-        Some(SandboxConfig::Openshell(openshell)) => {
+        SandboxConfig::Openshell(openshell) => {
             Arc::new(OpenShellLauncher::connect(worker, openshell.clone()).await?)
         }
     })

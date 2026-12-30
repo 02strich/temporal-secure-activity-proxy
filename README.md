@@ -37,8 +37,6 @@ command = ["python", "-u", "worker.py"]
 type = "none" # only for code you trust
 ```
 
-The other settings below go above `[sandbox]`, unless they are about the sandbox.
-
 The worker does not see the proxy's environment, only `PATH`, `HOME`, `TMPDIR`,
 `LANG`, `LC_ALL` and `TZ`. To pass other variables, name all it needs:
 
@@ -112,7 +110,7 @@ Logs go to stderr; `RUST_LOG` sets the level.
 ## Sandbox
 
 The `[sandbox]` section at the end of the config file says what confines the worker. It
-and its `type` are required, the proxy does not choose for you:
+and its `type` are required:
 
 | `type`           | Workers run                                 | Needs                                            |
 | ---------------- | ------------------------------------------- | ------------------------------------------------ |

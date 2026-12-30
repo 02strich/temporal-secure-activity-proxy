@@ -199,12 +199,9 @@ lifecycle. Its `type` names one of these, and the other settings depend on it:
 | `"openshell"`    | where an OpenShell gateway is | 2.9     |
 | `"none"`         | on the proxy's machine        |         |
 
-1. The proxy uses the type the config file names, on every system. Without the section
-   or without a type it exits with an error, so nobody runs workers unconfined by
-   accident.
-2. The proxy tries the sandbox once at startup. If it does not work the proxy exits
+1. The proxy tries the sandbox once at startup. If it does not work the proxy exits
    with an error. It never falls back to another sandbox or to none.
-3. With `"none"` the worker is a plain child process that nothing confines (8). It has
+2. With `"none"` the worker is a plain child process that nothing confines (8). It has
    no other settings, and the proxy logs a warning at startup.
 
 What the sandbox types have in common is in 2.10.

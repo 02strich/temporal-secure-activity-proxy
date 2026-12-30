@@ -1,4 +1,5 @@
-//! One worker process: start it, shake hands, and serve its calls until it exits or is killed.
+//! The supervisor of one worker process: starts it, shakes hands, and serves its calls until it exits
+//! or is killed.
 //!
 //! Which tasks it gets is up to the lifecycle that started it. The worker gets them through its
 //! [Feed], in every lifecycle.
@@ -100,7 +101,7 @@ pub enum Event {
     Idle { taken: u64 },
 }
 
-/// Everything a session needs that outlives one worker process.
+/// Everything a supervisor needs that outlives one worker process.
 pub struct Ctx {
     pub config: Config,
     pub server: Server,
@@ -134,7 +135,7 @@ impl ShutdownSignal {
     }
 }
 
-/// How a session ended.
+/// How a worker ended.
 pub enum End {
     /// The host asked the worker to shut down and it is gone.
     ShutDown,
@@ -176,12 +177,12 @@ pub async fn run(
         // After its task, the worker still has time to exit.
         .map(|left| left + ctx.config.shutdown_grace);
     match start(ctx, &limit, run_limit, room, feed).await {
-        Ok((mut session, id)) => {
+        Ok((mut supervisor, id)) => {
             if let Some(task) = first {
-                session.accept(task);
+                supervisor.accept(task);
             }
             let span = info_span!("worker", id);
-            session.run(limit).instrument(span).await
+            supervisor.run(limit).instrument(span).await
         }
         Err(end) => {
             let reason = match &end {
@@ -222,14 +223,14 @@ impl StartLimit {
 }
 
 /// Launches a worker that may run for `run_limit`, once `room` is set if there is one. Returns the
-/// worker's session and the id to log it under.
+/// worker's supervisor and the id to log it under.
 async fn start<'a>(
     ctx: &'a Ctx,
     limit: &StartLimit,
     run_limit: Option<Duration>,
     room: Option<CancellationToken>,
     feed: &'a mut Feed,
-) -> Result<(Session<'a>, String), End> {
+) -> Result<(Supervisor<'a>, String), End> {
     let launch = async {
         if let Some(room) = room {
             room.cancelled().await;
@@ -255,7 +256,7 @@ async fn start<'a>(
     let (in_tx, in_rx) = mpsc::channel(64);
     tokio::spawn(read_loop(output, in_tx));
 
-    let session = Session {
+    let supervisor = Supervisor {
         ctx,
         worker,
         out_tx: Some(out_tx),
@@ -274,7 +275,7 @@ async fn start<'a>(
             .map(|end| end - ctx.config.shutdown_grace - RETIRE_MARGIN),
         drain_deadline: None,
     };
-    Ok((session, id))
+    Ok((supervisor, id))
 }
 
 /// The next task from a feed. `None` when it ended. Waits forever if it had ended before, and from
@@ -289,7 +290,7 @@ async fn next_task(feed: &mut Feed, hold_at: Option<Instant>) -> Option<Task> {
     std::future::pending().await
 }
 
-struct Session<'a> {
+struct Supervisor<'a> {
     ctx: &'a Ctx,
     worker: Box<dyn RunningWorker>,
     /// Dropping it closes the worker's input once queued frames are written.
@@ -312,7 +313,7 @@ struct Session<'a> {
     drain_deadline: Option<Instant>,
 }
 
-impl Session<'_> {
+impl Supervisor<'_> {
     async fn run(mut self, limit: StartLimit) -> End {
         let end = self.serve(limit).await;
         self.finish(&end).await;

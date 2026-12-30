@@ -3,7 +3,7 @@
 
 use crate::{
     dispatch::{Dispatcher, TaskSender, TaskSource},
-    session::{End, Event, Feed, Purpose, ShutdownSignal},
+    supervisor::{End, Event, Feed, Purpose, ShutdownSignal},
 };
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{

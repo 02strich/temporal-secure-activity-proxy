@@ -1,5 +1,5 @@
 //! Gives all tasks of a workflow ID to the same worker process. Decides when such a worker starts,
-//! which tasks it gets and when it ends; [crate::session] runs it.
+//! which tasks it gets and when it ends; [crate::supervisor] runs it.
 //!
 //! Activities and Nexus tasks have the same number of places each, so that neither can keep the
 //! other out. A place is taken by an open request to the dispatcher for a task of that kind, and
@@ -8,7 +8,7 @@
 
 use crate::{
     dispatch::{Dispatcher, Response, Task, TaskSource},
-    session::{Event, Feed, Purpose},
+    supervisor::{Event, Feed, Purpose},
     tasks::TaskKind,
 };
 use std::{future::Future, time::Duration};

@@ -11,7 +11,7 @@ mod dispatch;
 mod launcher;
 mod pool;
 mod server;
-mod session;
+mod supervisor;
 mod tasks;
 mod workflow_sessions;
 
@@ -19,8 +19,8 @@ use clap::Parser;
 use config::{Config, Lifecycle};
 use dispatch::Dispatcher;
 use server::{Server, ServerOptions};
-use session::{Ctx, Feed};
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use supervisor::{Ctx, Feed};
 use tasks::TaskKind;
 use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{error, info, warn};
@@ -141,7 +141,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
 async fn fill_place(ctx: Arc<Ctx>) {
     let run_worker = |mut feed: Feed| {
         let ctx = ctx.clone();
-        async move { session::run(&ctx, None, None, &mut feed).await }
+        async move { supervisor::run(&ctx, None, None, &mut feed).await }
     };
     let startup_timeout = ctx.config.startup_timeout;
     pool::keep_running(&ctx.dispatcher, &ctx.shutdown, startup_timeout, run_worker).await;
@@ -157,7 +157,7 @@ async fn run_tasks(ctx: Arc<Ctx>, kind: TaskKind) {
         let Some(task) = rx.recv().await else {
             return;
         };
-        session::run(&ctx, Some(task), None, &mut Feed::single()).await;
+        supervisor::run(&ctx, Some(task), None, &mut Feed::single()).await;
     }
 }
 
@@ -194,7 +194,7 @@ async fn run_sessions(ctx: Arc<Ctx>) {
         async move {
             let mut single = Feed::single();
             let feed = job.queue.as_mut().unwrap_or(&mut single);
-            session::run(&ctx, Some(job.task), job.room, feed).await;
+            supervisor::run(&ctx, Some(job.task), job.room, feed).await;
             job.queue
         }
     };

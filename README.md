@@ -4,7 +4,8 @@ Runs an untrusted Temporal activity and Nexus worker in child processes, or in a
 sandbox on Modal or OpenShell, with no server connection of their own. The proxy
 polls Temporal for tasks and dispatches them to the worker over the worker's stdin
 and stdout, using the sdk-rust stdio protocol (`arch_docs/stdio_worker.md` in sdk-rust). It keeps the worker to the
-tasks it was given, kills it when a task runs past its timeout, and restarts it.
+tasks it was given, kills it when it is stuck in a task past its timeout, and restarts
+it.
 
 [docs/SPEC.md](docs/SPEC.md) describes the behavior in full.
 
@@ -73,7 +74,8 @@ max_sessions = 10 # optional, for local sandboxes or none
 `per-session` lets tasks of a workflow use what earlier ones left in memory or on disk,
 and keeps workflows apart. The proxy cannot tell when a workflow is done. With
 `session_idle_timeout`, a session ends when it had no task for that long. A session
-also ends, and its files are lost, when a task runs past its timeout.
+also ends, and its files are lost, when a task runs past its timeout while no other is
+running.
 
 `max_sessions` protects the proxy's machine: when more workflows need a process, the
 session that was idle for the longest ends. So set it to at least the number of

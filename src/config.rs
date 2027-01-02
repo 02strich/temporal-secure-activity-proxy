@@ -269,7 +269,7 @@ pub struct Config {
     /// Most server polls open at once, for each of activities and Nexus.
     #[serde(default = "default_max_concurrent_polls")]
     pub max_concurrent_polls: usize,
-    /// Time a task may run past its timeout before the proxy kills its worker.
+    /// Time a task may run past its timeout before the proxy gives up on it.
     #[serde(default = "five_seconds", deserialize_with = "duration")]
     pub timeout_grace: Duration,
     /// Time the worker has to send Ready after it starts.

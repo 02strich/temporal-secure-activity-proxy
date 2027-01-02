@@ -360,15 +360,8 @@ impl Supervisor<'_> {
                     self.check_finished();
                 }
                 _ = tick.tick() => {
-                    let now = StdInstant::now();
-                    let expired = self
-                        .inflight
-                        .iter()
-                        .find_map(|(token, task)| task.expired(now).map(|why| (token.clone(), why)));
-                    if let Some((token, why)) = expired {
-                        let task = self.inflight.remove(&token).expect("present");
-                        warn!(task = %task.label, "Task exceeded {why}, killing its worker");
-                        return self.kill(&format!("{} exceeded {why}", task.label)).await;
+                    if let Some(reason) = self.drop_expired() {
+                        return self.kill(&reason).await;
                     }
                 }
                 at = ctx.shutdown.requested(), if self.drain_deadline.is_none() => {
@@ -545,8 +538,27 @@ impl Supervisor<'_> {
         self.deliver();
     }
 
+    /// Gives up on tasks that are out of time, which the server has timed out already. Returns a
+    /// reason to kill the worker if that leaves it nothing to do: it may be stuck, and killing it then
+    /// costs no other task. So a worker whose slots are all stuck does not stay.
+    fn drop_expired(&mut self) -> Option<String> {
+        let now = StdInstant::now();
+        let mut reason = None;
+        self.inflight.retain(|token, task| {
+            let Some(why) = task.expired(now) else {
+                return true;
+            };
+            warn!(task = %task.label, "Task exceeded {why}");
+            reason = Some(format!("{} exceeded {why}", task.label));
+            self.undelivered.retain(|r| r.token() != token.as_slice());
+            false
+        });
+        // Tasks it did not poll for do not count: a stuck worker never does.
+        reason.filter(|_| self.inflight.len() == self.undelivered.len())
+    }
+
     /// From when on the worker gets none of its own tasks, because one it has is out of time. If that
-    /// does not end within the grace period the worker is killed, with all its tasks.
+    /// was its only one, the worker is killed after the grace period.
     fn hold_at(&self) -> Option<Instant> {
         if self.feed.purpose == Purpose::Any {
             return None; // Nobody else would get a task that is held here.

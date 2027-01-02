@@ -1,7 +1,7 @@
 //! Runs a Temporal activity and Nexus worker as a child process that has no server access of its
 //! own. The worker speaks the sdk-rust stdio protocol over its stdin and stdout. This proxy holds
 //! the server connection, polls for tasks and dispatches them to the worker's open polls, keeps
-//! the worker to the tasks it was given, and kills it when a task runs past its timeout.
+//! the worker to the tasks it was given, and kills it when it is stuck in a task past its timeout.
 //!
 //! `docs/SPEC.md` describes the behavior.
 

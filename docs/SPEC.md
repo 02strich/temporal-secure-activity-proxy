@@ -43,7 +43,7 @@ such as `"500ms"`, `"5s"` or `"2m"`.
 | `activities`            | `true`                        | Serve activity tasks.                                                                                                    |
 | `nexus`                 | `true`                        | Serve Nexus tasks.                                                                                                       |
 | `max_concurrent_polls`  | `5`                           | Most server polls open at once, for each of activities and Nexus.                                                        |
-| `timeout_grace`         | `"5s"`                        | Time a task may run past its timeout before its worker is killed.                                                        |
+| `timeout_grace`         | `"5s"`                        | Time a task may run past its timeout before the proxy gives up on it (5).                                                |
 | `startup_timeout`       | `"30s"`                       | Time a new worker has to start and complete the handshake.                                                               |
 | `shutdown_grace`        | `"30s"`                       | Time a worker has to exit, from the shutdown signal (7) or from when it gets no more tasks (2.3, 2.4).                   |
 
@@ -147,13 +147,13 @@ cannot tell whether there are others.
    workflows that are active at the same time.
 6. When a worker exits or is killed, what it held in memory is lost, and its sandbox
    ends with it. The next task of that workflow ID gets a new worker in an empty
-   sandbox. That goes for a retry after a timeout as well (5.5). The exception is a
+   sandbox. That goes for a retry after a timeout as well, if the worker was killed (5.6). The exception is a
    sandbox that several proxies share (11). Each has a worker of its own in it, so when
    one worker exits, those of the other proxies go on, and the sandbox and its files
    stay. The next worker joins them.
 7. While a task is past its timeout, or less than 500ms before it, the worker gets no
-   others. They wait until it has finished or the worker is killed, and then go to the
-   next. One that times out while it waits is dropped, because the server has already
+   others. They wait until it has finished or the proxy has given up on it. If the
+   worker is killed then (5.6), they go to the next. One that times out while it waits is dropped, because the server has already
    timed it out.
 8. The workflow of a Nexus operation comes from the link to its caller in the task. A
    workflow in another namespace is another workflow, even with the same ID. The link
@@ -408,8 +408,13 @@ place for a session. Activities and Nexus are handled separately and by the same
    plus `timeout_grace`.
 4. Deadlines count from when the proxy received the task from the server. In
    `per-task` and `per-session` mode this includes the time to start the process.
-5. When a task passes its deadline, the proxy kills the worker process. It does
-   not report that task, because the server has already timed it out.
+5. When a task passes its deadline, the proxy gives up on it: what the worker still
+   sends for it is refused (4). It does not report the task, because the server has
+   already timed it out. The worker's other tasks go on, and the code that ran out of
+   time may go on too, next to a retry of it.
+6. If the worker then has no other task that is still in time, the proxy kills it. Tasks
+   that wait for the worker to poll do not count. So a worker that is stuck, or whose
+   slots are all taken by stuck code, is replaced once its last task is out of time.
 
 ## 6. Lost workers
 
